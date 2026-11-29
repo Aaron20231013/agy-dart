@@ -79,13 +79,13 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 **Windows（PowerShell）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.5/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.6/install.ps1 | iex
 ```
 
 **macOS / Linux：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.5/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.6/install.sh | sh
 ```
 
 ### 方法二：直接发给 Antigravity 帮你装
@@ -93,13 +93,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.1
 复制下面这句发给 Antigravity 就行：
 
 ```text
-请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.10.5 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
+请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.10.6 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
 ```
 
 ### 方法三：克隆仓库自定义安装
 
 ```powershell
-git clone --branch v1.10.5 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.10.6 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell（加 -InstallRg 可顺手自动安装快速搜索工具 rg）
@@ -166,10 +166,12 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 
 ## 更新日志
 
+### v1.10.6
+- **瘦身默认运行期安装包（`quota-audit` 退回 `--with-devtools`）**：将 `scripts/quota-audit.mjs` 迁回 `devtoolsFiles`，移除运行期独立的 `context/lib/custom-agent-audit.js`（回归 `scripts/cache-audit.mjs`）并精简 `skills/agy-dart/SKILL.md` 中的冗余查账段落，保持默认安装包精简（`runtime=80`、`devtools=8`），同时完整保留 `v1.10.5` 的思考 Token 归因、`modelBreakdown` 与 `thinking_burn` 告警功能。
+
 ### v1.10.5
 - **思考 Token 美元归因与按模型/档位单会话均价表（`scripts/quota-audit.mjs`）**：将 `resolveModelPricing`、`computeStepCostUsd`（新增返回 `thinkingUsd`，`totalUsd` 保持逐位兼容）与 `isHighReasoningModel` 统一收敛至零外部依赖的 `context/lib/cache/profiles.js`（并由 `quota-audit.mjs` 与 `watchdog-lease-core.js` 原样重导出）；`quota-audit.mjs` 的 JSON（兼容 `schemaVersion: "1.2"`）与 Markdown 报表为 `layer3Billing`、`buckets`、`pools`、`topConversations` 补齐 `thinkingTokens`、`thinkingUsd` 与 `thinkingCostSharePct`，并新增 `modelBreakdown` 表（含 `avgUsdPerConversation` 单会话均价与同会话切模型精确分摊），一眼定位是否因长期挂着 `XHigh` 导致配额泄漏。
 - **`hooks/pre-invocation.mjs` 新增第 6 类零前缀污染 UI-only 告警（`thinking_burn`）**：高推理/旗舰模型会话同时满足累计思考 `>= 30,000 tokens` 且思考估算成本占比 `>= 60%` 时，按会话单次防抖触发中英双语 UI-only 提示（严格保持 `systemMessage: ""` + `metadata.user_markdown` 及 `cacheWatchInlineAlerts: false` 默认防崩溃守卫）；支持通过 `config.json` 与 `AGY_DART_*` 环境变量开关与调阈值（`thinkingBurnAlert`、`thinkingBurnMinTokens`、`thinkingBurnMinCostSharePct`），同步接入 `npm run doctor`、`ctx_doctor`（严守 `<= 8,400 B`）与内联诊断卡片。
-- **运行期默认内置 `quota-audit` 与 `#1890` 自定义 Agent 扫描（零 Turn-0 开销）**：将 `scripts/quota-audit.mjs` 与抽离的零依赖 `context/lib/custom-agent-audit.js` 纳入 `runtimeFiles`，默认安装即可直接按需执行 `#1890` 4× 审计与双池周额度基线校准，无需 `--with-devtools`，继续保持与 `cache-audit.mjs` 等开发工具严格隔离。
 
 ### v1.10.4
 - **修复检查引导栏长期卡红与耗时后缀污染**：在 `cache-analyzer.js`、`hooks/post-tool-use.mjs`、`checkpoints.js` 与 Sidecar 前端全链路统一剥离 `outputMode: "full"` 块名末尾的耗时后缀（如 `(136ms)` / `(1.2s)`，保留 `(v2)` 等非耗时括号），彻底解决重跑耗时变化后故障键无法消解的问题。

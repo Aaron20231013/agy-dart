@@ -79,13 +79,13 @@ Requires **Node.js 22.16+ (22.x) or Node.js 24+**. Zero third-party packages —
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.5/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.6/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.5/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.6/install.sh | sh
 ```
 
 ### Option 2: Let Antigravity install it
@@ -93,13 +93,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.1
 Send this to Antigravity:
 
 ```text
-Clone tag v1.10.5 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
+Clone tag v1.10.6 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
 ```
 
 ### Option 3: Clone & install with custom flags
 
 ```powershell
-git clone --branch v1.10.5 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.10.6 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell (optional -InstallRg auto-installs ripgrep)
@@ -166,10 +166,12 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 
 ## Changelog
 
+### v1.10.6
+- **Leaner default runtime footprint (`quota-audit` moved back to `--with-devtools`)**: Moved `scripts/quota-audit.mjs` back to `devtoolsFiles`, removed the standalone runtime `context/lib/custom-agent-audit.js` module (consolidated back into `scripts/cache-audit.mjs`), and trimmed the extra `quota-audit` block from `skills/agy-dart/SKILL.md` so default installs stay lean (`runtime=80`, `devtools=8`) while retaining all `v1.10.5` thinking-token attribution, `modelBreakdown`, and `thinking_burn` alert features.
+
 ### v1.10.5
 - **Thinking-token cost attribution & per-model cost-per-session table (`scripts/quota-audit.mjs`)**: Extracted `resolveModelPricing`, `computeStepCostUsd` (now returning `thinkingUsd` alongside bit-identical `totalUsd`), and `isHighReasoningModel` into zero-import `context/lib/cache/profiles.js` (re-exported cleanly from `quota-audit.mjs` and `watchdog-lease-core.js`). Upgraded `quota-audit.mjs` JSON (backward-compatible `schemaVersion: "1.2"`) and Markdown reports with `thinkingTokens`, `thinkingUsd`, and `thinkingCostSharePct` across `layer3Billing`, `buckets`, `pools`, and `topConversations`, plus a new `modelBreakdown` table (including `avgUsdPerConversation` and accurate mid-session model-switch accounting) to spot quota leaks from leaving `XHigh` on.
 - **6th zero-prefix-pollution UI-only alert (`thinking_burn`) in `hooks/pre-invocation.mjs`**: Adds a single-shot per-session EN/ZH reminder (`systemMessage: ""` + `metadata.user_markdown`, preserving default `cacheWatchInlineAlerts: false`) when a high-reasoning/flagship model crosses both `thinkingTokensTotal >= 30000` and `>= 60%` estimated session cost share. Configurable via `config.json` & `AGY_DART_*` env vars (`thinkingBurnAlert`, `thinkingBurnMinTokens`, `thinkingBurnMinCostSharePct`) and surfaced in `npm run doctor`, `ctx_doctor` (within the `<= 8,400 B` cap), and the MCP App diagnostics card.
-- **Runtime-bundled `quota-audit` & `#1890` custom-agent scanner (zero Turn-0 overhead)**: Moved `scripts/quota-audit.mjs` and the extracted zero-dependency `context/lib/custom-agent-audit.js` into `runtimeFiles` so installed plugins can run on-demand `#1890` 4× audits and weekly quota calibration without `--with-devtools`, while keeping `cache-audit.mjs` and devtools strictly isolated.
 
 ### v1.10.4
 - **Sticky check-guidance banner & duration-suffix normalization**: Uniformly strips trailing `outputMode: "full"` duration suffixes (`(136ms)` / `(1.2s)`) across `cache-analyzer.js`, `hooks/post-tool-use.mjs`, `checkpoints.js`, and the Sidecar UI without stripping non-duration labels (e.g. `(v2)`), preventing re-runs with different durations from stranding unresolved failures.

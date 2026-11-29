@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * agy-dart Quota Attribution & #1890 4x Custom-Agent Sentinel (`npm run quota:audit`).
- * Zero-dependency offline CLI (bundled in runtimeFiles, on-demand CLI, 0 Turn-0 token overhead) unifying 3 attribution layers:
+ * Zero-dependency offline CLI (devtools only, 0 Turn-0 token overhead) unifying 3 attribution layers:
  *   1. #1890 Custom/Plugin Agent 4x Sentinel: scans transcript `invoke_subagent` calls & transitive
  *      parent->child subagent lineage against the official 1x built-in allowlist + on-disk agents/*.md.
  *   2. #1886 Background Safety Monitor Attribution: reuses `safety-monitor-audit.js` to separate
@@ -19,7 +19,7 @@ import { getAntigravityBrainRoots } from "../context/lib/cache/transcript-locato
 import { extractStepTokenUsage, parseTimeMs, parseTranscriptLines } from "../context/lib/cache/usage-normalizer.js";
 import { auditSafetyMonitor } from "../context/lib/safety-monitor-audit.js";
 import { stableSortObject } from "../context/lib/stable-json.js";
-import { auditCustomAgentsOnly } from "../context/lib/custom-agent-audit.js";
+import { auditCustomAgentsOnly } from "./cache-audit.mjs";
 
 export { computeStepCostUsd, resolveModelPricing };
 

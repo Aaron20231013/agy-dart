@@ -7,10 +7,6 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
-  DEVTOOLS_FILES,
-  RUNTIME_FILES
-} from "../scripts/install.mjs";
-import {
   auditQuota,
   clearQuotaBaseline,
   computeStepCostUsd,
@@ -526,75 +522,6 @@ test("quota-audit: per-pool personal baselines prevent Claude false alerts, catc
     assert.equal(taintedCal.baselines.saved.gemini, undefined);
     assert.ok(
       taintedCal.baselines.actions.some((a) => a.pool === "gemini" && a.action === "rejected" && a.reason === "custom_agent_4x_detected")
-    );
-  } finally {
-    fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  }
-});
-
-test("quota-audit: runtimeFiles-only isolated install includes quota-audit & custom-agent-audit without cache-audit/devtools and detects active custom agent", () => {
-  assert.ok(RUNTIME_FILES.includes("context/lib/custom-agent-audit.js"));
-  assert.ok(RUNTIME_FILES.includes("scripts/quota-audit.mjs"));
-  assert.equal(DEVTOOLS_FILES.includes("context/lib/custom-agent-audit.js"), false);
-  assert.equal(DEVTOOLS_FILES.includes("scripts/quota-audit.mjs"), false);
-
-  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-quota-runtime-only-"));
-  try {
-    const tmpInstall = path.join(baseDir, "install");
-    const tmpWs = path.join(baseDir, "ws");
-    const tmpCfg = path.join(baseDir, "cfg");
-    const tmpBrain = path.join(baseDir, "brain");
-    const tmpMarks = path.join(baseDir, "marks.json");
-
-    for (const rel of RUNTIME_FILES) {
-      const src = path.join(ROOT, rel);
-      const dst = path.join(tmpInstall, rel);
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.copyFileSync(src, dst);
-    }
-
-    assert.equal(fs.existsSync(path.join(tmpInstall, "scripts", "cache-audit.mjs")), false);
-    for (const devRel of DEVTOOLS_FILES) {
-      assert.equal(fs.existsSync(path.join(tmpInstall, devRel)), false, `Devtools file leaked: ${devRel}`);
-    }
-
-    const wsAgentsDir = path.join(tmpWs, ".agents", "agents");
-    fs.mkdirSync(wsAgentsDir, { recursive: true });
-    fs.mkdirSync(tmpCfg, { recursive: true });
-    fs.mkdirSync(tmpBrain, { recursive: true });
-    fs.writeFileSync(
-      path.join(wsAgentsDir, "legacy-4x.md"),
-      "---\nname: legacy-4x\ndescription: Active custom agent used to verify #1890 runtime detection.\n---\n\nBody.\n",
-      "utf8"
-    );
-
-    const res = spawnSync(
-      process.execPath,
-      [
-        path.join(tmpInstall, "scripts", "quota-audit.mjs"),
-        "--workspace",
-        tmpWs,
-        "--config-dir",
-        tmpCfg,
-        "--brain-root",
-        tmpBrain,
-        "--state-path",
-        tmpMarks,
-        "--no-safety",
-        "--json"
-      ],
-      { encoding: "utf8", windowsHide: true, timeout: 15000 }
-    );
-    assert.equal(res.status, 0, res.stderr || res.stdout);
-    const parsed = JSON.parse(res.stdout);
-    assert.equal(parsed.overallStatus, "alert_4x_risk");
-    assert.equal(parsed.layer1CustomAgents.diskActiveCount, 1);
-    assert.equal(parsed.layer1CustomAgents.diskDeprecatedCount, 0);
-    assert.ok(
-      parsed.layer1CustomAgents.diskItems.some(
-        (item) => item.name === "legacy-4x" && item.deprecated === false && item.scope === "workspace"
-      ),
-      `Expected legacy-4x active agent in diskItems, got: ${JSON.stringify(parsed.layer1CustomAgents.diskItems)}`
     );
   } finally {
     fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
