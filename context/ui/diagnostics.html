@@ -633,7 +633,8 @@ tr:last-child td { border-bottom: none; }
       ["Diff Read", feat.diffReadEnabled],
       ["Secret Redaction", feat.secretRedactionEnabled],
       ["Sensitive Guard: " + (feat.sensitiveFileGuardMode || "off"), feat.sensitiveFileGuardMode && feat.sensitiveFileGuardMode !== "off"],
-      ["Safety Audit", feat.safetyAuditEnabled]
+      ["Safety Audit", feat.safetyAuditEnabled],
+      ["Thinking Burn", feat.thinkingBurnAlertEnabled]
     ];
     for (const [label, on] of toggles) {
       pills.appendChild(el("span", "badge " + (on ? "ok" : ""), label + (label.includes(":") ? "" : (on ? ": on" : ": off"))));
@@ -814,7 +815,7 @@ tr:last-child td { border-bottom: none; }
   window.addEventListener("message", onHostMessage);
 
   sendRequest("ui/initialize", {
-    appInfo: { name: "agy-dart-diagnostics", version: "1.10.4" },
+    appInfo: { name: "agy-dart-diagnostics", version: "1.10.5" },
     appCapabilities: {},
     protocolVersion: PROTOCOL_VERSION
   })

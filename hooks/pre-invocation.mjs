@@ -23,9 +23,12 @@ import {
   resolveSessionId
 } from "./compile-cache.mjs";
 import { getConfigSnapshot } from "../context/lib/config.js";
+import { computeStepCostUsd, isHighReasoningModel } from "../context/lib/cache/profiles.js";
 
 const CONTEXT_WARN_TOKENS = 130000;
 const CONTEXT_CRITICAL_TOKENS = 160000;
+const DEFAULT_THINKING_BURN_MIN_TOKENS = 30000;
+const DEFAULT_THINKING_BURN_MIN_COST_SHARE_PCT = 60;
 
 function extractPreInvocationPayloadCwd(payload = {}) {
   if (!payload || typeof payload !== "object") return "";
@@ -145,7 +148,17 @@ function formatChatWindowBadge(workspaceLabel = "", convTitle = "", isZh = false
 
 export function evaluateCacheAlerts(
   diag,
-  { sessionId, store, invocationNum = null, lang = null, isBackgroundWakeup = false }
+  {
+    sessionId,
+    store,
+    invocationNum = null,
+    lang = null,
+    isBackgroundWakeup = false,
+    thinkingBurnAlert = true,
+    thinkingBurnMinTokens = DEFAULT_THINKING_BURN_MIN_TOKENS,
+    thinkingBurnMinCostSharePct = DEFAULT_THINKING_BURN_MIN_COST_SHARE_PCT,
+    nowMs = Date.now()
+  }
 ) {
   const alerts = [];
   if (!diag || diag.turnsWithUsage === 0) return alerts;
@@ -169,6 +182,7 @@ export function evaluateCacheAlerts(
   const ttlExpiringKey = `cache_alert:${sessionId}:ttl_expiring_turn`;
   const mediaKey = `cache_alert:${sessionId}:media`;
   const loopKey = `cache_alert:${sessionId}:loop`;
+  const thinkingBurnKey = `cache_alert:${sessionId}:thinking_burn`;
   const getAlertMeta = (k, def = "") =>
     typeof store.getTimedMeta === "function" ? store.getTimedMeta(k, def) : store.getMeta(k, def);
   const setAlertMeta = (k, v) =>
@@ -411,6 +425,56 @@ export function evaluateCacheAlerts(
     }
   } else if (lw && lw.status === "ok" && getAlertMeta(loopKey, "")) {
     store.deleteMeta(loopKey);
+  }
+
+  // 6. High-reasoning thinking token burn alert (once per session)
+  if (thinkingBurnAlert !== false && !isBackgroundWakeup && !getAlertMeta(thinkingBurnKey, "")) {
+    const minTokens =
+      Number.isFinite(Number(thinkingBurnMinTokens)) && Number(thinkingBurnMinTokens) > 0
+        ? Math.floor(Number(thinkingBurnMinTokens))
+        : DEFAULT_THINKING_BURN_MIN_TOKENS;
+    const minSharePct =
+      Number.isFinite(Number(thinkingBurnMinCostSharePct)) && Number(thinkingBurnMinCostSharePct) > 0
+        ? Math.min(100, Math.max(1, Number(thinkingBurnMinCostSharePct)))
+        : DEFAULT_THINKING_BURN_MIN_COST_SHARE_PCT;
+    const thinkingTokens = Number(diag.thinkingTokensTotal || 0);
+    const modelName = typeof diag.currentModel === "string" ? diag.currentModel.trim() : "";
+    if (thinkingTokens >= minTokens && isHighReasoningModel(modelName)) {
+      const uncachedIn = Math.max(0, Number(diag.uncachedInputTokensTotal || 0));
+      const cachedIn = Math.max(0, Number(diag.cachedTokensTotal || 0));
+      const createIn = Math.max(0, Number(diag.cacheCreationTokensTotal || 0));
+      const visibleOut = Math.max(0, Number(diag.outputTokensTotal || 0));
+      const stepCost = computeStepCostUsd(
+        {
+          inputTokens: uncachedIn,
+          cacheReadTokens: cachedIn,
+          cacheCreationTokens: createIn,
+          outputTokens: visibleOut,
+          thinkingTokens
+        },
+        modelName,
+        nowMs
+      );
+      const thinkingUsd = stepCost.thinkingUsd;
+      let totalUsd = stepCost.totalUsd;
+      if (uncachedIn === 0 && cachedIn === 0 && createIn === 0 && Number(diag.estimatedInputCostUsd || 0) > 0) {
+        totalUsd += Number(diag.estimatedInputCostUsd);
+      }
+      const rawSharePct = totalUsd > 0 ? (thinkingUsd / totalUsd) * 100 : 0;
+      if (totalUsd > 0 && rawSharePct >= minSharePct) {
+        setAlertMeta(thinkingBurnKey, "1");
+        const sharePct = Math.min(100, Math.round(rawSharePct));
+        const thinkingUsdStr = formatUsdShort(thinkingUsd);
+        const safeModel = modelName.replace(/[`\r\n]/g, "").trim() || "unknown";
+        const usdPartZh = thinkingUsdStr ? `约 ${thinkingUsdStr}，` : "";
+        const usdPartEn = thinkingUsdStr ? `~${thinkingUsdStr}, ` : "";
+        alerts.push(
+          isZh
+            ? `思考 Token 已累计 **${formatK(thinkingTokens)} tokens**（${usdPartZh}占本会话估算账单 **${sharePct}%**，当前模型 \`${safeModel}\`）。若已完成方案设计进入常规改码，建议切至 \`High\`/轻量模型或开启 \`agy-cmd\` 轻执行以节省额度。`
+            : `Thinking tokens reached **${formatK(thinkingTokens)}** (${usdPartEn}**${sharePct}%** of estimated session cost on \`${safeModel}\`). Once past planning into routine coding, consider switching to \`High\` / a lighter model or enabling \`agy-cmd\` light execution to save quota.`
+        );
+      }
+    }
   }
 
   return alerts;
@@ -1244,7 +1308,10 @@ async function main() {
       store,
       invocationNum: payload?.invocationNum ?? payload?.invocation_num ?? null,
       lang: uiLang,
-      isBackgroundWakeup
+      isBackgroundWakeup,
+      thinkingBurnAlert: effectiveCfg.thinkingBurnAlert,
+      thinkingBurnMinTokens: effectiveCfg.thinkingBurnMinTokens,
+      thinkingBurnMinCostSharePct: effectiveCfg.thinkingBurnMinCostSharePct
     });
     store.close();
     store = null;

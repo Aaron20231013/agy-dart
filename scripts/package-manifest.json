@@ -41,6 +41,7 @@
     "context/lib/json-crusher.js",
     "context/lib/handoff.js",
     "context/lib/safety-monitor-audit.js",
+    "context/lib/custom-agent-audit.js",
     "context/lib/watchdog-lease-core.js",
     "context/lib/watchdog-transcript.js",
     "context/lib/watchdog-summaries.js",
@@ -74,6 +75,7 @@
     "sidecars/dashboard/update-archive.mjs",
     "sidecars/dashboard/version-update.mjs",
     "scripts/package-manifest.json",
+    "scripts/quota-audit.mjs",
     "scripts/install.mjs",
     "scripts/targets/shared.mjs",
     "scripts/targets/antigravity.mjs",
@@ -87,13 +89,13 @@
     "fast/benchmark.mjs",
     "context/lib/cache-simulator.js",
     "scripts/cache-audit.mjs",
-    "scripts/quota-audit.mjs",
     "scripts/prefix-budget.mjs",
     "scripts/verify-package-graph.mjs",
     "scripts/gen-review-brief.mjs"
   ],
   "runtimeAssets": [
-    "dsh/plugin.mjs"
+    "dsh/plugin.mjs",
+    "scripts/quota-audit.mjs"
   ],
   "targetModules": [
     "scripts/targets/shared.mjs",

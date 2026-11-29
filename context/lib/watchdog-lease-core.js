@@ -8,9 +8,10 @@
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isHighReasoningModel } from "./cache/profiles.js";
 import { redactSecrets } from "./security.js";
 import { truncateUtf8Safe } from "./stable-json.js";
-export { truncateUtf8Safe };
+export { isHighReasoningModel, truncateUtf8Safe };
 
 export const WATCHDOG_LEASE_PREFIX = "watchdog_lease:";
 export const WATCHDOG_PHASES = Object.freeze({
@@ -35,9 +36,6 @@ export const SUBAGENT_TOOL_RE =
   /^(?:subagent|task|agent|delegate|call_subagent|invoke_subagent|run_workflow|schedule|manage_task|send_message|browser_subagent|spawn_subagent|run_subagent)$/i;
 export const LONG_MCP_TOOL_RE = /^(?:ctx_execute|ctx_batch|run_checks)$/i;
 export const SLOW_GEN_TOOL_RE = /^(?:generate_image|image_generator)$/i;
-const LOW_OR_MEDIUM_EFFORT_RE = /(?:^|[-_/\s(])(?:low|medium|med|minimal)(?:$|[-_/\s)])/i;
-const HIGH_REASONING_MODEL_RE =
-  /(?:^|[-_/\s(])(?:high|xhigh)(?:$|[-_/\s)])|thinking|(?:^|[-_/\s(])o[134](?:$|[-_/\s.)])|deepseek[-_/\s]?r1|(?:^|[-_/\s(])opus(?:$|[-_/\s).\d])|gemini[-_/\s]?4(?:[-_/\s.])?(?:carbon|neon)(?:$|[-_/\s.\d])|orchestrator[-_/\s._]*neon/i;
 export const KNOWN_MCP_TOOL_RE =
   /^(?:ctx_execute|ctx_batch|ctx_index|ctx_search|ctx_resume|ctx_stats|ctx_doctor|ctx_purge|batch_search|apply_edits|read_slices|run_checks|list_resources|read_resource)$/i;
 const HOST_NAMESPACE_RE = /^(?:default_api|builtin|host|antigravity|core|native)$/i;
@@ -593,14 +591,6 @@ export function extractBareToolName(rawName) {
     return tail;
   }
   return afterColon;
-}
-
-export function isHighReasoningModel(model) {
-  if (typeof model !== "string") return false;
-  const trimmed = model.trim();
-  if (!trimmed) return false;
-  if (LOW_OR_MEDIUM_EFFORT_RE.test(trimmed)) return false;
-  return HIGH_REASONING_MODEL_RE.test(trimmed);
 }
 
 export function deriveLlmSubphase({ contextTokens = 0, mediaCount = 0, isCompactCmd = false, model = "" } = {}) {

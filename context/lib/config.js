@@ -44,6 +44,9 @@ export const CONFIG_DEFAULTS = Object.freeze({
   cacheWatch: true,
   // Opt-in only until Antigravity fixes upstream ScrubInternalFields map<string, string> panic (#1394 / #1845)
   cacheWatchInlineAlerts: false,
+  thinkingBurnAlert: true,
+  thinkingBurnMinTokens: 30000,
+  thinkingBurnMinCostSharePct: 60,
   cacheTtlSec: null,
   windowTokens: null,
   warnTokens: null,
@@ -590,6 +593,25 @@ export function getConfigSnapshot(options = {}) {
       parseDisableEnvFlag(env?.AGY_DART_DISABLE_CACHE_WATCH_INLINE_ALERTS);
   }
   pick("cacheWatchInlineAlerts", cacheWatchInlineAlertsEnv, cfgBool("cacheWatchInlineAlerts"));
+  let thinkingBurnAlertEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_THINKING_BURN_ALERT) === true) {
+    thinkingBurnAlertEnv = false;
+  } else {
+    thinkingBurnAlertEnv =
+      parseEnvBool(env?.AGY_DART_THINKING_BURN_ALERT) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_THINKING_BURN_ALERT);
+  }
+  pick("thinkingBurnAlert", thinkingBurnAlertEnv, cfgBool("thinkingBurnAlert"));
+  pick(
+    "thinkingBurnMinTokens",
+    clampInt(parsePositiveInt(env?.AGY_DART_THINKING_BURN_MIN_TOKENS), 1000, 1000000),
+    clampInt(parsePositiveInt(cfg.thinkingBurnMinTokens), 1000, 1000000)
+  );
+  pick(
+    "thinkingBurnMinCostSharePct",
+    clampInt(parsePositiveInt(env?.AGY_DART_THINKING_BURN_MIN_COST_SHARE_PCT), 1, 100),
+    clampInt(parsePositiveInt(cfg.thinkingBurnMinCostSharePct), 1, 100)
+  );
   pick("cacheTtlSec", parsePositiveNumber(env?.AGY_DART_CACHE_TTL_SEC), parsePositiveNumber(cfg.cacheTtlSec));
   pick("windowTokens", parsePositiveNumber(env?.AGY_DART_WINDOW_TOKENS), parsePositiveNumber(cfg.windowTokens));
   pick("warnTokens", parsePositiveNumber(env?.AGY_DART_WARN_TOKENS), parsePositiveNumber(cfg.warnTokens));
@@ -932,6 +954,11 @@ export function formatEffectiveConfigLines(snapshot = getConfigSnapshot(), extra
       `watermarkNotify=${wmNotifyDisplay} (${sources.watermarkDesktopNotify}), ` +
       `keepalive=${values.ttlKeepalive} (${sources.ttlKeepalive}, max=${values.ttlKeepaliveMaxCount}, interval=${kaIntervalLabel}, lead=${values.ttlKeepaliveLeadSec}s, minRem=${values.ttlKeepaliveMinRemainSec}s, minCtx=${values.ttlKeepaliveMinContextPct}%), ` +
       `lead=${values.ttlNotifyLeadSec}s, minTokens=${values.ttlNotifyMinTokens}, lang=${values.uiLang} (${sources.uiLang})`
+  );
+  lines.push(
+    `  - Thinking burn : enabled=${Boolean(values.cacheWatch && values.thinkingBurnAlert)} (flag=${values.thinkingBurnAlert} [${sources.thinkingBurnAlert}], cacheWatch=${values.cacheWatch}), ` +
+      `minTokens=${values.thinkingBurnMinTokens} (${sources.thinkingBurnMinTokens}), ` +
+      `minCostShare=${values.thinkingBurnMinCostSharePct}% (${sources.thinkingBurnMinCostSharePct})`
   );
 
   const overrides = Object.keys(sources)

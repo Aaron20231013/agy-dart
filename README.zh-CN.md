@@ -64,7 +64,7 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 6. **密钥打码与敏感文件防护**：日志和网页里的 API Key、口令自动打码；可挡住 AI 误读 `.env` 等敏感文件，并防止陌生仓库的 Git 配置偷偷执行外部命令。
 7. **把单次返回压在 8.8 KB 内**：Antigravity 单次工具返回超过约 10 KB 会转存临时文件、害 AI 多跑一轮去读；插件把返回稳在 8.8 KB 内，还会把简短命令省下的字数匀给真正报错的长堆栈。
 8. **面板看账本、聊天内联卡片与一键更新**：右侧面板可看上下文都花在读文件、终端还是子助手上，查看最近 15 轮缓存命中走势，调 `ctx_stats` / `ctx_doctor` 还能直接在聊天里看交互式诊断卡片（Antigravity `v2.35.1+` 支持一键点进右侧面板）；顶栏支持一键检查/自动更新，命令行还能拿历史记录测算缓存和续温成本。
-9. **和各类 Skill 放心叠加，还能做体检与扣额归因**：你装的各类 Skill 照常管流程，插件在底层负责防盲读、压日志和保缓存，互不打架；跑 `node bin/agy-dart.mjs audit skills` 查各 Skill 开场占用，或跑 `node bin/agy-dart.mjs audit quota`（配合 `--mark-gemini` / `--mark-claude-gpt` 与 `--calibrate-baseline`）按模型池拆清 1× 正常消耗、`#1890` 自定义 Agent 4× 越界与 `#1886` 后台安全审查。
+9. **和各类 Skill 放心叠加，还能做体检与扣额归因**：你装的各类 Skill 照常管流程，插件在底层负责防盲读、压日志和保缓存，互不打架；跑 `node bin/agy-dart.mjs audit skills` 查各 Skill 开场占用，或跑 `node bin/agy-dart.mjs audit quota`（配合 `--mark-gemini` / `--mark-claude-gpt` 与 `--calibrate-baseline`）按模型池拆清 1× 正常消耗、思考 Token 成本归因与按模型均价拆解（`modelBreakdown`）、`#1890` 自定义 Agent 4× 越界与 `#1886` 后台安全审查。
 
 > Antigravity 官方更新很勤，点一下右上角 **Star** 方便随时跟进兼容更新。
 
@@ -79,13 +79,13 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 **Windows（PowerShell）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.4/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.5/install.ps1 | iex
 ```
 
 **macOS / Linux：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.4/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.5/install.sh | sh
 ```
 
 ### 方法二：直接发给 Antigravity 帮你装
@@ -93,13 +93,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.1
 复制下面这句发给 Antigravity 就行：
 
 ```text
-请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.10.4 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
+请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.10.5 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
 ```
 
 ### 方法三：克隆仓库自定义安装
 
 ```powershell
-git clone --branch v1.10.4 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.10.5 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell（加 -InstallRg 可顺手自动安装快速搜索工具 rg）
@@ -133,6 +133,7 @@ node scripts/install.mjs uninstall                   # 卸载
 - **桌面弹窗提醒（默认关闭）**：缓存临期、任务卡死、后台偷烧额度（**偷烧弹窗提醒**）的桌面弹窗全默认关闭，按需在面板里单独打开。
 - **一键更新 / 自动更新**：顶栏可直接点「检查更新 / 立即更新」原地升级；旁边的 **「自动更新：关/开」** 默认关闭，打开后同大版本新发布会在后台静默升级。
 - **其他开关**：暂停保护、清理旧记录、调整文件读取大小上限，都可以在面板里直接改。
+- **高推理思考烧额提醒（`~/.agy-dart/config.json` / `AGY_DART_*`）**：开启可选内联横幅 `cacheWatchInlineAlerts` 后，当高推理模型的思考 Token 与成本占比双达标时，`PreInvocation` 会单次触发零前缀污染提示（`thinkingBurnAlert` 默认 `true`，环境变量 `AGY_DART_THINKING_BURN_ALERT` / `AGY_DART_DISABLE_THINKING_BURN_ALERT`；`thinkingBurnMinTokens` 默认 `30000`，`AGY_DART_THINKING_BURN_MIN_TOKENS`；`thinkingBurnMinCostSharePct` 默认 `60`，`AGY_DART_THINKING_BURN_MIN_COST_SHARE_PCT`）。
 
 也可以用命令切拦截档位和工具加载方式：
 
@@ -164,6 +165,11 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## 更新日志
+
+### v1.10.5
+- **思考 Token 美元归因与按模型/档位单会话均价表（`scripts/quota-audit.mjs`）**：将 `resolveModelPricing`、`computeStepCostUsd`（新增返回 `thinkingUsd`，`totalUsd` 保持逐位兼容）与 `isHighReasoningModel` 统一收敛至零外部依赖的 `context/lib/cache/profiles.js`（并由 `quota-audit.mjs` 与 `watchdog-lease-core.js` 原样重导出）；`quota-audit.mjs` 的 JSON（兼容 `schemaVersion: "1.2"`）与 Markdown 报表为 `layer3Billing`、`buckets`、`pools`、`topConversations` 补齐 `thinkingTokens`、`thinkingUsd` 与 `thinkingCostSharePct`，并新增 `modelBreakdown` 表（含 `avgUsdPerConversation` 单会话均价与同会话切模型精确分摊），一眼定位是否因长期挂着 `XHigh` 导致配额泄漏。
+- **`hooks/pre-invocation.mjs` 新增第 6 类零前缀污染 UI-only 告警（`thinking_burn`）**：高推理/旗舰模型会话同时满足累计思考 `>= 30,000 tokens` 且思考估算成本占比 `>= 60%` 时，按会话单次防抖触发中英双语 UI-only 提示（严格保持 `systemMessage: ""` + `metadata.user_markdown` 及 `cacheWatchInlineAlerts: false` 默认防崩溃守卫）；支持通过 `config.json` 与 `AGY_DART_*` 环境变量开关与调阈值（`thinkingBurnAlert`、`thinkingBurnMinTokens`、`thinkingBurnMinCostSharePct`），同步接入 `npm run doctor`、`ctx_doctor`（严守 `<= 8,400 B`）与内联诊断卡片。
+- **运行期默认内置 `quota-audit` 与 `#1890` 自定义 Agent 扫描（零 Turn-0 开销）**：将 `scripts/quota-audit.mjs` 与抽离的零依赖 `context/lib/custom-agent-audit.js` 纳入 `runtimeFiles`，默认安装即可直接按需执行 `#1890` 4× 审计与双池周额度基线校准，无需 `--with-devtools`，继续保持与 `cache-audit.mjs` 等开发工具严格隔离。
 
 ### v1.10.4
 - **修复检查引导栏长期卡红与耗时后缀污染**：在 `cache-analyzer.js`、`hooks/post-tool-use.mjs`、`checkpoints.js` 与 Sidecar 前端全链路统一剥离 `outputMode: "full"` 块名末尾的耗时后缀（如 `(136ms)` / `(1.2s)`，保留 `(v2)` 等非耗时括号），彻底解决重跑耗时变化后故障键无法消解的问题。

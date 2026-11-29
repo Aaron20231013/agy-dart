@@ -1343,7 +1343,8 @@ export function createTools({
           secretRedactionEnabled: isSecretRedactionEnabled(),
           sensitiveFileGuardMode: getSensitiveFileGuardMode(),
           readGuardMode: cfgSnap.values.readGuardMode,
-          safetyAuditEnabled: cfgSnap.values.safetyAudit !== false
+          safetyAuditEnabled: cfgSnap.values.safetyAudit !== false,
+          thinkingBurnAlertEnabled: Boolean(cfgSnap.values.cacheWatch && cfgSnap.values.thinkingBurnAlert)
         },
         readGuard: {
           mode: cfgSnap.values.readGuardMode,
@@ -1361,6 +1362,12 @@ export function createTools({
           minBytes: cfgSnap.values.readDedupMinBytes,
           maxSteps: cfgSnap.values.readDedupMaxSteps,
           maxTurns: cfgSnap.values.readDedupMaxTurns
+        },
+        thinkingBurn: {
+          enabled: Boolean(cfgSnap.values.cacheWatch && cfgSnap.values.thinkingBurnAlert),
+          flag: cfgSnap.values.thinkingBurnAlert,
+          minTokens: cfgSnap.values.thinkingBurnMinTokens,
+          minCostSharePct: cfgSnap.values.thinkingBurnMinCostSharePct
         },
         safetyMonitor,
         config: {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * agy-dart Quota Attribution & #1890 4x Custom-Agent Sentinel (`npm run quota:audit`).
- * Zero-dependency offline CLI (devtools only, 0 Turn-0 token overhead) unifying 3 attribution layers:
+ * Zero-dependency offline CLI (bundled in runtimeFiles, on-demand CLI, 0 Turn-0 token overhead) unifying 3 attribution layers:
  *   1. #1890 Custom/Plugin Agent 4x Sentinel: scans transcript `invoke_subagent` calls & transitive
  *      parent->child subagent lineage against the official 1x built-in allowlist + on-disk agents/*.md.
  *   2. #1886 Background Safety Monitor Attribution: reuses `safety-monitor-audit.js` to separate
@@ -14,12 +14,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveModelProfile, roundUsd } from "../context/lib/cache/profiles.js";
+import { computeStepCostUsd, resolveModelPricing, resolveModelProfile, roundUsd } from "../context/lib/cache/profiles.js";
 import { getAntigravityBrainRoots } from "../context/lib/cache/transcript-locator.js";
 import { extractStepTokenUsage, parseTimeMs, parseTranscriptLines } from "../context/lib/cache/usage-normalizer.js";
 import { auditSafetyMonitor } from "../context/lib/safety-monitor-audit.js";
 import { stableSortObject } from "../context/lib/stable-json.js";
-import { auditCustomAgentsOnly } from "./cache-audit.mjs";
+import { auditCustomAgentsOnly } from "../context/lib/custom-agent-audit.js";
+
+export { computeStepCostUsd, resolveModelPricing };
 
 export const BUILTIN_SUBAGENT_TYPES = Object.freeze([
   "self",
@@ -45,7 +47,6 @@ export const QUOTA_POOL_LABELS = Object.freeze({
 const DEFAULT_HOURS = 24;
 const MAX_MARKS = 50;
 const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
-const GEMINI4_CARBON_PHASE2_MS = Date.parse("2026-12-01T00:00:00Z");
 
 const PREFERRED_TRANSCRIPT_SUBPATHS = Object.freeze([
   [".system_generated", "logs", "transcript.jsonl"],
@@ -76,6 +77,12 @@ function roundNum(n, digits = 4) {
   if (!Number.isFinite(n)) return 0;
   const f = 10 ** digits;
   return Math.round(n * f) / f;
+}
+
+function computePctShare(part, total) {
+  return total > 0 && Number.isFinite(part) && Number.isFinite(total)
+    ? roundNum(Math.min(100, Math.max(0, (part / total) * 100)), 1)
+    : 0;
 }
 
 function unquoteArgString(raw) {
@@ -136,159 +143,6 @@ export function resolveQuotaPool(modelName) {
     return "claude-gpt";
   }
   return "other";
-}
-
-/**
- * Resolve exact reference API pricing (USD per 1M tokens) for input, cache read, cache write, and output.
- * Covers Antigravity Gemini 4 (Neon/Carbon/Argon/Hydrogen/Helix), Gemini 3.x/2.5, Claude 4/5, and GPT families,
- * falling back cleanly to `resolveModelProfile()`.
- */
-export function resolveModelPricing(modelName, atMs = Date.now()) {
-  const raw = typeof modelName === "string" ? modelName.trim() : "";
-  const lower = raw.toLowerCase();
-  const profile = resolveModelProfile(raw);
-  const ts = Number.isFinite(atMs) ? atMs : Date.now();
-
-  let inputPer1M = profile.inputPer1M;
-  let cacheReadPer1M = profile.inputPer1M * (1 - profile.cacheDiscountRate);
-  let outputPer1M = profile.inputPer1M * 5;
-  let cacheWriteMultiplier = profile.cacheWriteMultiplier ?? 1.0;
-  let cacheWrite1hMultiplier = profile.cacheWrite1hMultiplier ?? cacheWriteMultiplier;
-
-  if (lower) {
-    if (/(?:^|[-_/\s.])neon(?:$|[-_/\s.\d])/.test(lower)) {
-      inputPer1M = 3.0;
-      cacheReadPer1M = 0.15;
-      outputPer1M = 15.0;
-      cacheWriteMultiplier = 1.0;
-      cacheWrite1hMultiplier = 1.0;
-    } else if (
-      /(?:^|[-_/\s.])(?:carbon|argon)(?:$|[-_/\s.\d])/.test(lower) ||
-      lower === "gemini-pro-orchestrator"
-    ) {
-      const phase2 = ts >= GEMINI4_CARBON_PHASE2_MS;
-      inputPer1M = phase2 ? 4.0 : 2.0;
-      cacheReadPer1M = phase2 ? 0.2 : 0.1;
-      outputPer1M = phase2 ? 20.0 : 10.0;
-      cacheWriteMultiplier = 1.0;
-      cacheWrite1hMultiplier = 1.0;
-    } else if (/(?:^|[-_/\s.])hydrogen(?:$|[-_/\s.\d])/.test(lower) || lower === "gemini-flash-worker-agy") {
-      inputPer1M = 1.5;
-      cacheReadPer1M = 0.075;
-      outputPer1M = 7.5;
-      cacheWriteMultiplier = 1.0;
-      cacheWrite1hMultiplier = 1.0;
-    } else if (/(?:^|[-_/\s.])helix(?:$|[-_/\s.\d])/.test(lower)) {
-      inputPer1M = 0.3;
-      cacheReadPer1M = 0.015;
-      outputPer1M = 2.5;
-      cacheWriteMultiplier = 1.0;
-      cacheWrite1hMultiplier = 1.0;
-    } else if (/gemini[-_]?3\.[678][-_]?flash/.test(lower)) {
-      if (lower.includes("low")) {
-        inputPer1M = 0.3;
-        cacheReadPer1M = 0.03;
-        outputPer1M = 2.5;
-      } else {
-        inputPer1M = 0.75;
-        cacheReadPer1M = 0.075;
-        outputPer1M = 3.75;
-      }
-    } else if (/gemini[-_]?3\.5[-_]?flash[-_]?lite/.test(lower)) {
-      inputPer1M = 0.3;
-      cacheReadPer1M = 0.03;
-      outputPer1M = 2.5;
-    } else if (/gemini[-_]?3\.5[-_]?flash/.test(lower)) {
-      inputPer1M = 1.5;
-      cacheReadPer1M = 0.15;
-      outputPer1M = 9.0;
-    } else if (/gemini[-_]?3\.1[-_]?pro|gemini[-_]?pro[-_]?(?:default|agent|b)\b/.test(lower)) {
-      inputPer1M = 2.0;
-      cacheReadPer1M = 0.2;
-      outputPer1M = 12.0;
-    } else if (/gemini[-_]?2\.5[-_]?pro/.test(lower)) {
-      inputPer1M = 1.25;
-      cacheReadPer1M = 0.125;
-      outputPer1M = 10.0;
-    } else if (/gemini[-_]?2\.5[-_]?flash[-_]?lite/.test(lower)) {
-      inputPer1M = 0.1;
-      cacheReadPer1M = 0.01;
-      outputPer1M = 0.4;
-    } else if (/gemini[-_]?2\.5[-_]?flash/.test(lower)) {
-      inputPer1M = 0.3;
-      cacheReadPer1M = 0.03;
-      outputPer1M = 2.5;
-    } else if (/claude[-_]?fable[-_]?5[-_.]?2/.test(lower)) {
-      inputPer1M = 8.0;
-      cacheReadPer1M = 0.2;
-      outputPer1M = 40.0;
-    } else if (/claude[-_]?opus[-_]?5[-_.]?5|orchestrator[-_]?opus[-_]?5[-_.]?5/.test(lower)) {
-      inputPer1M = 4.0;
-      cacheReadPer1M = 0.2;
-      outputPer1M = 20.0;
-    } else if (/claude[-_]?opus[-_]?(?:4[-_.]?[5678]|5\b)/.test(lower)) {
-      inputPer1M = 5.0;
-      cacheReadPer1M = 0.5;
-      outputPer1M = 25.0;
-    } else if (/claude[-_]?sonnet[-_]?5[-_.]?5/.test(lower)) {
-      inputPer1M = 2.0;
-      cacheReadPer1M = 0.1;
-      outputPer1M = 10.0;
-    } else if (/claude[-_]?sonnet/.test(lower)) {
-      inputPer1M = 3.0;
-      cacheReadPer1M = 0.3;
-      outputPer1M = 15.0;
-    } else if (/claude[-_]?haiku[-_]?5[-_.]?5/.test(lower)) {
-      inputPer1M = 0.1;
-      cacheReadPer1M = 0.01;
-      outputPer1M = 0.5;
-    } else if (/claude[-_]?haiku/.test(lower)) {
-      inputPer1M = 1.0;
-      cacheReadPer1M = 0.1;
-      outputPer1M = 5.0;
-    } else if (/gpt[-_]?5\.4/.test(lower)) {
-      inputPer1M = 2.5;
-      cacheReadPer1M = 0.25;
-      outputPer1M = 15.0;
-    } else if (/gpt[-_]?5/.test(lower)) {
-      inputPer1M = 1.25;
-      cacheReadPer1M = 0.125;
-      outputPer1M = 10.0;
-    } else if (/gpt[-_]?4\.1/.test(lower)) {
-      inputPer1M = 2.0;
-      cacheReadPer1M = 0.5;
-      outputPer1M = 8.0;
-    } else if (/gpt[-_]?4o/.test(lower)) {
-      inputPer1M = 2.5;
-      cacheReadPer1M = 1.25;
-      outputPer1M = 10.0;
-    }
-  }
-
-  return {
-    model: raw || "unknown",
-    inputPer1M,
-    cacheReadPer1M,
-    outputPer1M,
-    cacheWriteMultiplier,
-    cacheWrite1hMultiplier
-  };
-}
-
-export function computeStepCostUsd(usage, modelName, atMs = Date.now()) {
-  const p = resolveModelPricing(modelName, atMs);
-  const inputUsd = (usage.inputTokens / 1e6) * p.inputPer1M;
-  const cacheReadUsd = (usage.cacheReadTokens / 1e6) * p.cacheReadPer1M;
-  const c1h = Math.min(usage.cacheCreationTokens, usage.cacheCreation1hTokens || 0);
-  const c5m = Math.max(0, usage.cacheCreationTokens - c1h);
-  const cacheWriteUsd =
-    (c5m / 1e6) * p.inputPer1M * p.cacheWriteMultiplier +
-    (c1h / 1e6) * p.inputPer1M * p.cacheWrite1hMultiplier;
-  const outputTotal = (usage.outputTokens || 0) + (usage.thinkingTokens || 0);
-  const outputUsd = (outputTotal / 1e6) * p.outputPer1M;
-  const totalUsd = inputUsd + cacheReadUsd + cacheWriteUsd + outputUsd;
-  const cacheSavingsUsd = Math.max(0, (usage.cacheReadTokens / 1e6) * (p.inputPer1M - p.cacheReadPer1M));
-  return { totalUsd, cacheSavingsUsd, pricing: p };
 }
 
 function readTranscriptStepsBounded(filePath) {
@@ -422,7 +276,9 @@ export function scanQuotaTranscripts({
     cacheReadTokens: 0,
     cacheCreationTokens: 0,
     outputTokens: 0,
+    thinkingTokens: 0,
     usd1x: 0,
+    thinkingUsd: 0,
     cacheSavingsUsd: 0
   });
 
@@ -444,9 +300,12 @@ export function scanQuotaTranscripts({
       cacheReadTokens: 0,
       cacheCreationTokens: 0,
       outputTokens: 0,
+      thinkingTokens: 0,
       usd1x: 0,
+      thinkingUsd: 0,
       cacheSavingsUsd: 0,
       models: new Set(),
+      modelUsage: new Map(),
       firstStepMs: null,
       lastStepMs: null,
       poolUsage: {
@@ -528,8 +387,9 @@ export function scanQuotaTranscripts({
       }
       const modelName = explicitModel || lastKnownModel || "unknown";
       const stepPool = resolveQuotaPool(modelName);
-      const { totalUsd, cacheSavingsUsd } = computeStepCostUsd(usage, modelName, stepTsMs);
-      const stepOut = (usage.outputTokens || 0) + (usage.thinkingTokens || 0);
+      const { totalUsd, thinkingUsd, cacheSavingsUsd } = computeStepCostUsd(usage, modelName, stepTsMs);
+      const stepThinking = usage.thinkingTokens || 0;
+      const stepOut = (usage.outputTokens || 0) + stepThinking;
 
       const pu = agg.poolUsage[stepPool] || agg.poolUsage.other;
       pu.steps += 1;
@@ -537,7 +397,9 @@ export function scanQuotaTranscripts({
       pu.cacheReadTokens += usage.cacheReadTokens;
       pu.cacheCreationTokens += usage.cacheCreationTokens;
       pu.outputTokens += stepOut;
+      pu.thinkingTokens += stepThinking;
       pu.usd1x += totalUsd;
+      pu.thinkingUsd += thinkingUsd;
       pu.cacheSavingsUsd += cacheSavingsUsd;
 
       if (activePool !== "all" && stepPool !== activePool) continue;
@@ -547,9 +409,39 @@ export function scanQuotaTranscripts({
       agg.cacheReadTokens += usage.cacheReadTokens;
       agg.cacheCreationTokens += usage.cacheCreationTokens;
       agg.outputTokens += stepOut;
+      agg.thinkingTokens += stepThinking;
       agg.usd1x += totalUsd;
+      agg.thinkingUsd += thinkingUsd;
       agg.cacheSavingsUsd += cacheSavingsUsd;
       agg.models.add(modelName);
+
+      let mu = agg.modelUsage.get(modelName);
+      if (!mu) {
+        mu = {
+          model: modelName,
+          pool: stepPool,
+          steps: 0,
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0,
+          usd1x: 0,
+          thinkingUsd: 0,
+          cacheSavingsUsd: 0
+        };
+        agg.modelUsage.set(modelName, mu);
+      }
+      mu.steps += 1;
+      mu.inputTokens += usage.inputTokens;
+      mu.cacheReadTokens += usage.cacheReadTokens;
+      mu.cacheCreationTokens += usage.cacheCreationTokens;
+      mu.outputTokens += stepOut;
+      mu.thinkingTokens += stepThinking;
+      mu.usd1x += totalUsd;
+      mu.thinkingUsd += thinkingUsd;
+      mu.cacheSavingsUsd += cacheSavingsUsd;
+
       if (agg.firstStepMs === null || stepTsMs < agg.firstStepMs) agg.firstStepMs = stepTsMs;
       if (agg.lastStepMs === null || stepTsMs > agg.lastStepMs) agg.lastStepMs = stepTsMs;
     }
@@ -631,7 +523,9 @@ export function scanQuotaTranscripts({
     cacheReadTokens: 0,
     cacheCreationTokens: 0,
     outputTokens: 0,
+    thinkingTokens: 0,
     usd1x: 0,
+    thinkingUsd: 0,
     cacheSavingsUsd: 0
   });
 
@@ -654,7 +548,7 @@ export function scanQuotaTranscripts({
 
   const conversations = [];
   const customAgentAlerts = [];
-  const byModel = new Map();
+  const modelAggMap = new Map();
 
   // Also check custom invocations even if their child transcript wasn't discovered
   const seenAlertKeys = new Set();
@@ -689,7 +583,9 @@ export function scanQuotaTranscripts({
       pb.cacheReadTokens += pu.cacheReadTokens;
       pb.cacheCreationTokens += pu.cacheCreationTokens;
       pb.outputTokens += pu.outputTokens;
+      pb.thinkingTokens += pu.thinkingTokens;
       pb.usd1x += pu.usd1x;
+      pb.thinkingUsd += pu.thinkingUsd;
       pb.cacheSavingsUsd += pu.cacheSavingsUsd;
       if (cls.isCustomLineage) {
         pb.customAgentUsd1x += pu.usd1x;
@@ -705,7 +601,9 @@ export function scanQuotaTranscripts({
     b.cacheReadTokens += info.cacheReadTokens;
     b.cacheCreationTokens += info.cacheCreationTokens;
     b.outputTokens += info.outputTokens;
+    b.thinkingTokens += info.thinkingTokens;
     b.usd1x += info.usd1x;
+    b.thinkingUsd += info.thinkingUsd;
     b.cacheSavingsUsd += info.cacheSavingsUsd;
 
     const totalPrompt = info.inputTokens + info.cacheReadTokens;
@@ -721,8 +619,11 @@ export function scanQuotaTranscripts({
       inputTokens: info.inputTokens,
       cacheReadTokens: info.cacheReadTokens,
       outputTokens: info.outputTokens,
+      thinkingTokens: info.thinkingTokens,
       cacheHitPct,
       usd1x: roundUsd(info.usd1x),
+      thinkingUsd: roundUsd(info.thinkingUsd),
+      thinkingCostSharePct: computePctShare(info.thinkingUsd, info.usd1x),
       estimatedEffectiveUsd: roundUsd(cls.isCustomLineage ? info.usd1x * 4 : info.usd1x),
       models: [...info.models].sort(compareAscii),
       firstStepAt: info.firstStepMs ? new Date(info.firstStepMs).toISOString() : null,
@@ -742,14 +643,69 @@ export function scanQuotaTranscripts({
       });
     }
 
-    for (const m of info.models) {
-      byModel.set(m, (byModel.get(m) || 0) + 1);
+    for (const [mName, mu] of info.modelUsage.entries()) {
+      let aggM = modelAggMap.get(mName);
+      if (!aggM) {
+        aggM = {
+          model: mName,
+          pool: mu.pool,
+          conversationCount: 0,
+          steps: 0,
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0,
+          rawUsd1x: 0,
+          rawThinkingUsd: 0,
+          rawCacheSavingsUsd: 0
+        };
+        modelAggMap.set(mName, aggM);
+      }
+      aggM.conversationCount += 1;
+      aggM.steps += mu.steps;
+      aggM.inputTokens += mu.inputTokens;
+      aggM.cacheReadTokens += mu.cacheReadTokens;
+      aggM.cacheCreationTokens += mu.cacheCreationTokens;
+      aggM.outputTokens += mu.outputTokens;
+      aggM.thinkingTokens += mu.thinkingTokens;
+      aggM.rawUsd1x += mu.usd1x;
+      aggM.rawThinkingUsd += mu.thinkingUsd;
+      aggM.rawCacheSavingsUsd += mu.cacheSavingsUsd;
     }
   }
 
   conversations.sort((a, b) => (b.usd1x !== a.usd1x ? b.usd1x - a.usd1x : compareAscii(a.convId, b.convId)));
 
+  const modelBreakdown = [...modelAggMap.values()]
+    .map((m) => {
+      const mPrompt = m.inputTokens + m.cacheReadTokens;
+      return {
+        model: m.model,
+        pool: m.pool,
+        conversationCount: m.conversationCount,
+        steps: m.steps,
+        inputTokens: m.inputTokens,
+        cacheReadTokens: m.cacheReadTokens,
+        cacheCreationTokens: m.cacheCreationTokens,
+        outputTokens: m.outputTokens,
+        thinkingTokens: m.thinkingTokens,
+        cacheHitPct: mPrompt > 0 ? roundNum((m.cacheReadTokens / mPrompt) * 100, 1) : 0,
+        usd1x: roundUsd(m.rawUsd1x),
+        thinkingUsd: roundUsd(m.rawThinkingUsd),
+        thinkingCostSharePct: computePctShare(m.rawThinkingUsd, m.rawUsd1x),
+        avgUsdPerConversation: m.conversationCount > 0 ? roundUsd(m.rawUsd1x / m.conversationCount) : 0,
+        cacheSavingsUsd: roundUsd(m.rawCacheSavingsUsd)
+      };
+    })
+    .sort((a, b) => (b.usd1x !== a.usd1x ? b.usd1x - a.usd1x : compareAscii(a.model, b.model)));
+
   const totalUsd1x = buckets.main.usd1x + buckets.builtin_subagent.usd1x + buckets.custom_agent.usd1x;
+  const totalThinkingTokens =
+    buckets.main.thinkingTokens + buckets.builtin_subagent.thinkingTokens + buckets.custom_agent.thinkingTokens;
+  const totalThinkingUsdRaw =
+    buckets.main.thinkingUsd + buckets.builtin_subagent.thinkingUsd + buckets.custom_agent.thinkingUsd;
+  const thinkingCostSharePct = computePctShare(totalThinkingUsdRaw, totalUsd1x);
   const customExtra3xUsd = buckets.custom_agent.usd1x * 3;
   const totalCacheSavingsUsd =
     buckets.main.cacheSavingsUsd + buckets.builtin_subagent.cacheSavingsUsd + buckets.custom_agent.cacheSavingsUsd;
@@ -762,11 +718,15 @@ export function scanQuotaTranscripts({
     totalInput + totalCacheRead > 0 ? roundNum((totalCacheRead / (totalInput + totalCacheRead)) * 100, 1) : 0;
 
   for (const key of Object.keys(buckets)) {
+    buckets[key].thinkingCostSharePct = computePctShare(buckets[key].thinkingUsd, buckets[key].usd1x);
     buckets[key].usd1x = roundUsd(buckets[key].usd1x);
+    buckets[key].thinkingUsd = roundUsd(buckets[key].thinkingUsd);
     buckets[key].cacheSavingsUsd = roundUsd(buckets[key].cacheSavingsUsd);
   }
   for (const key of Object.keys(pools)) {
+    pools[key].thinkingCostSharePct = computePctShare(pools[key].thinkingUsd, pools[key].usd1x);
     pools[key].usd1x = roundUsd(pools[key].usd1x);
+    pools[key].thinkingUsd = roundUsd(pools[key].thinkingUsd);
     pools[key].cacheSavingsUsd = roundUsd(pools[key].cacheSavingsUsd);
     pools[key].customAgentUsd1x = roundUsd(pools[key].customAgentUsd1x);
     pools[key].customExtra3xUsd = roundUsd(pools[key].customExtra3xUsd);
@@ -781,8 +741,11 @@ export function scanQuotaTranscripts({
     totalInputTokens: totalInput,
     totalCacheReadTokens: totalCacheRead,
     totalOutputTokens: totalOutput,
+    totalThinkingTokens,
     overallCacheHitPct,
     totalUsd1x: roundUsd(totalUsd1x),
+    totalThinkingUsd: roundUsd(totalThinkingUsdRaw),
+    thinkingCostSharePct,
     customExtra3xUsd: roundUsd(customExtra3xUsd),
     estimatedEffectiveUsd: roundUsd(totalUsd1x + customExtra3xUsd),
     totalCacheSavingsUsd: roundUsd(totalCacheSavingsUsd),
@@ -791,6 +754,7 @@ export function scanQuotaTranscripts({
     builtinInvocationCount: invocations.filter((x) => !x.isCustom).length,
     buckets,
     pools,
+    modelBreakdown,
     customAgentAlerts,
     conversations
   };
@@ -1454,12 +1418,16 @@ export function auditQuota(options = {}) {
       totalInputTokens: transcripts.totalInputTokens,
       totalCacheReadTokens: transcripts.totalCacheReadTokens,
       totalOutputTokens: transcripts.totalOutputTokens,
+      totalThinkingTokens: transcripts.totalThinkingTokens,
       overallCacheHitPct: transcripts.overallCacheHitPct,
       totalUsd1x: transcripts.totalUsd1x,
+      totalThinkingUsd: transcripts.totalThinkingUsd,
+      thinkingCostSharePct: transcripts.thinkingCostSharePct,
       estimatedEffectiveUsd: transcripts.estimatedEffectiveUsd,
       totalCacheSavingsUsd: transcripts.totalCacheSavingsUsd,
       buckets: transcripts.buckets,
       pools: transcripts.pools,
+      modelBreakdown: transcripts.modelBreakdown,
       topConversations: transcripts.conversations.slice(0, 10)
     },
     calibration,
@@ -1483,6 +1451,11 @@ function fmtUsd(n) {
   return `$${Number(n || 0).toFixed(3)}`;
 }
 
+function safeMdCell(val, fallback = "unknown") {
+  const s = String(val ?? "").replace(/[`|\r\n]/g, " ").trim();
+  return s || fallback;
+}
+
 export function formatQuotaAuditMarkdown(report) {
   const l1 = report.layer1CustomAgents;
   const l2 = report.layer2SafetyMonitor;
@@ -1502,6 +1475,7 @@ export function formatQuotaAuditMarkdown(report) {
     `- **综合判定**: **${badge}**`,
     `- **统计窗口**: \`${report.window.startAt}\` → \`${report.window.endAt}\` (${report.window.mode})`,
     `- **全机 1× 等效账单**: **${fmtUsd(l3.totalUsd1x)}**（缓存命中 **${l3.overallCacheHitPct}%**，缓存省下 ${fmtUsd(l3.totalCacheSavingsUsd)}；含 4× 越界估算总计 ${fmtUsd(l3.estimatedEffectiveUsd)}）`,
+    `- **思考 Token 开销**: **${(l3.totalThinkingTokens || 0).toLocaleString("en-US")} tokens** · **${fmtUsd(l3.totalThinkingUsd)}**（占 1× 账单 **${l3.thinkingCostSharePct ?? 0}%**）`,
     "",
     "## 1. #1890 自定义 Agent 4× 越界哨兵",
     "",
@@ -1535,8 +1509,8 @@ export function formatQuotaAuditMarkdown(report) {
   if (report.pool && report.pool !== "all") {
     lines.push(`- **当前过滤模型池**: \`${report.pool}\`（${QUOTA_POOL_LABELS[report.pool] || report.pool}）`, "");
   }
-  lines.push("| 分类 | 会话数 | 步数 | 非缓存输入 | 缓存读取 | 输出 | 1× 等效美元 |");
-  lines.push("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
+  lines.push("| 分类 | 会话数 | 步数 | 非缓存输入 | 缓存读取 | 输出 | 思考 Token | 思考美元 (占比) | 1× 等效美元 |");
+  lines.push("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const [label, key] of [
     ["默认主会话 (1×)", "main"],
     ["官方内置子智能体 (1×)", "builtin_subagent"],
@@ -1544,18 +1518,42 @@ export function formatQuotaAuditMarkdown(report) {
   ]) {
     const b = l3.buckets[key];
     lines.push(
-      `| ${label} | ${b.conversationCount} | ${b.steps} | ${b.inputTokens.toLocaleString("en-US")} | ${b.cacheReadTokens.toLocaleString("en-US")} | ${b.outputTokens.toLocaleString("en-US")} | ${fmtUsd(b.usd1x)} |`
+      `| ${label} | ${b.conversationCount} | ${b.steps} | ${b.inputTokens.toLocaleString("en-US")} | ${b.cacheReadTokens.toLocaleString("en-US")} | ${b.outputTokens.toLocaleString("en-US")} | ${(b.thinkingTokens || 0).toLocaleString("en-US")} | ${fmtUsd(b.thinkingUsd)} (${b.thinkingCostSharePct ?? 0}%) | ${fmtUsd(b.usd1x)} |`
     );
   }
   if (l3.pools) {
     lines.push("", "### 按模型周额度池分桶（Gemini vs Claude/GPT）", "");
-    lines.push("| 模型池 | 涉及会话 | 步数 | 非缓存输入 | 缓存读取 | 输出 | 1× 等效美元 |");
-    lines.push("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    lines.push("| 模型池 | 涉及会话 | 步数 | 非缓存输入 | 缓存读取 | 输出 | 思考 Token | 思考美元 (占比) | 1× 等效美元 |");
+    lines.push("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     for (const poolKey of ["gemini", "claude-gpt", "other"]) {
       const pb = l3.pools[poolKey];
       if (!pb || (poolKey === "other" && pb.steps === 0)) continue;
       lines.push(
-        `| ${QUOTA_POOL_LABELS[poolKey]} | ${pb.conversationCount} | ${pb.steps} | ${pb.inputTokens.toLocaleString("en-US")} | ${pb.cacheReadTokens.toLocaleString("en-US")} | ${pb.outputTokens.toLocaleString("en-US")} | ${fmtUsd(pb.usd1x)} |`
+        `| ${QUOTA_POOL_LABELS[poolKey]} | ${pb.conversationCount} | ${pb.steps} | ${pb.inputTokens.toLocaleString("en-US")} | ${pb.cacheReadTokens.toLocaleString("en-US")} | ${pb.outputTokens.toLocaleString("en-US")} | ${(pb.thinkingTokens || 0).toLocaleString("en-US")} | ${fmtUsd(pb.thinkingUsd)} (${pb.thinkingCostSharePct ?? 0}%) | ${fmtUsd(pb.usd1x)} |`
+      );
+    }
+  }
+  if (Array.isArray(l3.modelBreakdown) && l3.modelBreakdown.length > 0) {
+    lines.push("", "### 按模型/思考档位成本与单会话均价", "");
+    lines.push("| 模型 / 档位 | 会话数 | 步数 | 思考 Token | 思考成本占比 | 1× 等效美元 | 单会话均价 |");
+    lines.push("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for (const m of l3.modelBreakdown) {
+      lines.push(
+        `| \`${safeMdCell(m.model)}\` | ${m.conversationCount} | ${m.steps} | ${(m.thinkingTokens || 0).toLocaleString("en-US")} | ${m.thinkingCostSharePct ?? 0}% | ${fmtUsd(m.usd1x)} | ${fmtUsd(m.avgUsdPerConversation)} |`
+      );
+    }
+  }
+  if (Array.isArray(l3.topConversations) && l3.topConversations.length > 0) {
+    lines.push("", "### 高消耗会话 Top 10", "");
+    lines.push("| 会话 ID | 分类 | 步数 | 缓存命中 | 思考 Token | 思考美元 (占比) | 1× 等效美元 | 模型 |");
+    lines.push("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |");
+    for (const c of l3.topConversations) {
+      const modelsStr =
+        Array.isArray(c.models) && c.models.length > 0
+          ? c.models.map((m) => `\`${safeMdCell(m)}\``).join(", ")
+          : "—";
+      lines.push(
+        `| \`${safeMdCell(c.convId)}\` | ${safeMdCell(c.bucket)} | ${c.steps} | ${c.cacheHitPct ?? 0}% | ${(c.thinkingTokens || 0).toLocaleString("en-US")} | ${fmtUsd(c.thinkingUsd)} (${c.thinkingCostSharePct ?? 0}%) | ${fmtUsd(c.usd1x)} | ${modelsStr} |`
       );
     }
   }

@@ -7,8 +7,13 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
+  DEVTOOLS_FILES,
+  RUNTIME_FILES
+} from "../scripts/install.mjs";
+import {
   auditQuota,
   clearQuotaBaseline,
+  computeStepCostUsd,
   evaluateQuotaCalibration,
   formatQuotaAuditMarkdown,
   isBuiltinSubagentType,
@@ -522,6 +527,241 @@ test("quota-audit: per-pool personal baselines prevent Claude false alerts, catc
     assert.ok(
       taintedCal.baselines.actions.some((a) => a.pool === "gemini" && a.action === "rejected" && a.reason === "custom_agent_4x_detected")
     );
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("quota-audit: runtimeFiles-only isolated install includes quota-audit & custom-agent-audit without cache-audit/devtools and detects active custom agent", () => {
+  assert.ok(RUNTIME_FILES.includes("context/lib/custom-agent-audit.js"));
+  assert.ok(RUNTIME_FILES.includes("scripts/quota-audit.mjs"));
+  assert.equal(DEVTOOLS_FILES.includes("context/lib/custom-agent-audit.js"), false);
+  assert.equal(DEVTOOLS_FILES.includes("scripts/quota-audit.mjs"), false);
+
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-quota-runtime-only-"));
+  try {
+    const tmpInstall = path.join(baseDir, "install");
+    const tmpWs = path.join(baseDir, "ws");
+    const tmpCfg = path.join(baseDir, "cfg");
+    const tmpBrain = path.join(baseDir, "brain");
+    const tmpMarks = path.join(baseDir, "marks.json");
+
+    for (const rel of RUNTIME_FILES) {
+      const src = path.join(ROOT, rel);
+      const dst = path.join(tmpInstall, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(src, dst);
+    }
+
+    assert.equal(fs.existsSync(path.join(tmpInstall, "scripts", "cache-audit.mjs")), false);
+    for (const devRel of DEVTOOLS_FILES) {
+      assert.equal(fs.existsSync(path.join(tmpInstall, devRel)), false, `Devtools file leaked: ${devRel}`);
+    }
+
+    const wsAgentsDir = path.join(tmpWs, ".agents", "agents");
+    fs.mkdirSync(wsAgentsDir, { recursive: true });
+    fs.mkdirSync(tmpCfg, { recursive: true });
+    fs.mkdirSync(tmpBrain, { recursive: true });
+    fs.writeFileSync(
+      path.join(wsAgentsDir, "legacy-4x.md"),
+      "---\nname: legacy-4x\ndescription: Active custom agent used to verify #1890 runtime detection.\n---\n\nBody.\n",
+      "utf8"
+    );
+
+    const res = spawnSync(
+      process.execPath,
+      [
+        path.join(tmpInstall, "scripts", "quota-audit.mjs"),
+        "--workspace",
+        tmpWs,
+        "--config-dir",
+        tmpCfg,
+        "--brain-root",
+        tmpBrain,
+        "--state-path",
+        tmpMarks,
+        "--no-safety",
+        "--json"
+      ],
+      { encoding: "utf8", windowsHide: true, timeout: 15000 }
+    );
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.overallStatus, "alert_4x_risk");
+    assert.equal(parsed.layer1CustomAgents.diskActiveCount, 1);
+    assert.equal(parsed.layer1CustomAgents.diskDeprecatedCount, 0);
+    assert.ok(
+      parsed.layer1CustomAgents.diskItems.some(
+        (item) => item.name === "legacy-4x" && item.deprecated === false && item.scope === "workspace"
+      ),
+      `Expected legacy-4x active agent in diskItems, got: ${JSON.stringify(parsed.layer1CustomAgents.diskItems)}`
+    );
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("quota-audit: thinking-token cost attribution, modelBreakdown (mid-session switch, avgUsdPerConversation, --pool filter) & Markdown tables", () => {
+  // Direct computeStepCostUsd verification
+  const neonStep = computeStepCostUsd(
+    { inputTokens: 100000, cacheReadTokens: 200000, cacheCreationTokens: 0, outputTokens: 2000, thinkingTokens: 48000 },
+    "gemini-4-neon-xhigh",
+    Date.parse("2026-11-28T10:00:00Z")
+  );
+  // input: 0.1*3 = 0.30; cacheRead: 0.2*0.15 = 0.03; thinking: 0.048*15 = 0.72; visible: 0.002*15 = 0.03 => total = 1.08
+  assert.ok(Math.abs(neonStep.thinkingUsd - 0.72) < 1e-9);
+  assert.ok(Math.abs(neonStep.totalUsd - 1.08) < 1e-9);
+  assert.ok(neonStep.cacheSavingsUsd > 0);
+
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-quota-thinking-"));
+  try {
+    const brainRoot = path.join(baseDir, "brain");
+    const cfgDir = path.join(baseDir, "cfg");
+    const wsDir = path.join(baseDir, "ws");
+    const marksPath = path.join(baseDir, "quota-marks.json");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    const nowMs = Date.parse("2026-11-28T12:00:00Z");
+    const t1 = "2026-11-28T10:00:00Z";
+    const t2 = "2026-11-28T10:05:00Z";
+    const t3 = "2026-11-28T10:10:00Z";
+
+    // Conv A: switches mid-session from gemini-4-neon-xhigh (heavy thinking) to gemini-4-hydrogen (cheap execution)
+    // Neon: input=100k ($0.30), thinking=100k ($1.50), output=10k ($0.15) => $1.95 total, $1.50 thinking
+    // Hydrogen: input=200k ($0.30), thinking=0, output=10k ($0.075) => $0.375 total, $0 thinking
+    writeTranscript(
+      brainRoot,
+      "conv-switch-1",
+      [
+        { step_index: 0, type: "USER_INPUT", created_at: t1, content: "plan then code" },
+        { step_index: 1, type: "PLANNER_RESPONSE", created_at: t1, model: "gemini-4-neon-xhigh", input_tokens: 100000, cache_read_tokens: 0, output_tokens: 10000, thinking_tokens: 100000 },
+        { step_index: 2, type: "PLANNER_RESPONSE", created_at: t2, model: "gemini-4-hydrogen", input_tokens: 200000, cache_read_tokens: 0, output_tokens: 10000, thinking_tokens: 0 }
+      ],
+      nowMs
+    );
+
+    // Conv B: also uses gemini-4-neon-xhigh (tests conversationCount=2 & avgUsdPerConversation) + custom pipe/backtick char sanitization test
+    // Neon: input=50k ($0.15), thinking=50k ($0.75), output=0 => $0.90 total, $0.75 thinking
+    writeTranscript(
+      brainRoot,
+      "conv-neon-2",
+      [
+        { step_index: 0, type: "USER_INPUT", created_at: t2, content: "second neon conv" },
+        { step_index: 1, type: "PLANNER_RESPONSE", created_at: t2, model: "gemini-4-neon-xhigh", input_tokens: 50000, cache_read_tokens: 0, output_tokens: 0, thinking_tokens: 50000 }
+      ],
+      nowMs
+    );
+
+    // Conv C: Claude pool (claude-opus-5-5-high: $4/1M in, $20/1M out) + custom pipe/backtick in model name check on another step
+    // Opus: input=100k ($0.40), thinking=60k ($1.20), output=20k ($0.40) => $2.00 total, $1.20 thinking (60.0%)
+    writeTranscript(
+      brainRoot,
+      "conv-claude-3",
+      [
+        { step_index: 0, type: "USER_INPUT", created_at: t3, content: "opus reasoning" },
+        { step_index: 1, type: "PLANNER_RESPONSE", created_at: t3, model: "claude-opus-5-5-high", input_tokens: 100000, cache_read_tokens: 0, output_tokens: 20000, thinking_tokens: 60000 }
+      ],
+      nowMs
+    );
+
+    // Conv D: model with markdown special chars (`|\n) to verify Markdown table sanitization
+    // Space before `|` ensures neon pricing ($3/1M in, $15/1M out => $0.015 thinking) while keeping |`\n
+    writeTranscript(
+      brainRoot,
+      "conv-sanitize-4",
+      [
+        { step_index: 0, type: "USER_INPUT", created_at: t3, content: "weird model" },
+        { step_index: 1, type: "PLANNER_RESPONSE", created_at: t3, model: "gemini-4-neon |`bad\nmodel", input_tokens: 10000, cache_read_tokens: 0, output_tokens: 0, thinking_tokens: 1000 }
+      ],
+      nowMs
+    );
+
+    const reportAll = auditQuota({
+      brainRoots: [brainRoot],
+      workspace: wsDir,
+      configDir: cfgDir,
+      statePath: marksPath,
+      hours: 24,
+      nowMs,
+      includeSafety: false
+    });
+
+    assert.equal(reportAll.schemaVersion, "1.2");
+    const l3 = reportAll.layer3Billing;
+    // Total thinking tokens: 100k + 50k + 60k + 1k = 211k
+    assert.equal(l3.totalThinkingTokens, 211000);
+    // Total outputTokens remains backward-compatible (visible + thinking): (10k+100k) + 10k + 50k + (20k+60k) + 1k = 251k
+    assert.equal(l3.totalOutputTokens, 251000);
+    // Total thinking USD: 1.50 + 0.75 + 1.20 + 0.015 = 3.465
+    assert.equal(l3.totalThinkingUsd, 3.465);
+    // Total 1x USD: 1.95 + 0.375 + 0.90 + 2.00 + 0.045 = 5.270
+    assert.equal(l3.totalUsd1x, 5.27);
+    assert.equal(l3.thinkingCostSharePct, 65.7);
+
+    // Buckets & pools carry thinking breakdown
+    assert.equal(l3.buckets.main.thinkingTokens, 211000);
+    assert.equal(l3.buckets.main.thinkingUsd, 3.465);
+    assert.equal(l3.buckets.main.thinkingCostSharePct, 65.7);
+    assert.equal(l3.pools.gemini.thinkingTokens, 151000);
+    assert.equal(l3.pools.gemini.thinkingUsd, 2.265);
+    assert.equal(l3.pools["claude-gpt"].thinkingTokens, 60000);
+    assert.equal(l3.pools["claude-gpt"].thinkingUsd, 1.2);
+    assert.equal(l3.pools["claude-gpt"].thinkingCostSharePct, 60);
+
+    // topConversations sorted by usd1x desc & include thinking attribution
+    assert.equal(l3.topConversations[0].convId, "conv-switch-1");
+    assert.equal(l3.topConversations[0].thinkingTokens, 100000);
+    assert.equal(l3.topConversations[0].thinkingUsd, 1.5);
+    assert.equal(l3.topConversations[0].thinkingCostSharePct, 64.5); // 1.5 / 2.325 = 64.5%
+
+    // modelBreakdown sorted by usd1x desc, deterministic tie-break
+    assert.equal(l3.modelBreakdown.length, 4);
+    assert.equal(l3.modelBreakdown[0].model, "gemini-4-neon-xhigh");
+    assert.equal(l3.modelBreakdown[0].pool, "gemini");
+    assert.equal(l3.modelBreakdown[0].conversationCount, 2);
+    assert.equal(l3.modelBreakdown[0].steps, 2);
+    assert.equal(l3.modelBreakdown[0].thinkingTokens, 150000);
+    assert.equal(l3.modelBreakdown[0].usd1x, 2.85);
+    assert.equal(l3.modelBreakdown[0].thinkingUsd, 2.25);
+    assert.equal(l3.modelBreakdown[0].thinkingCostSharePct, 78.9); // 2.25 / 2.85 = 78.947 -> 78.9
+    assert.equal(l3.modelBreakdown[0].avgUsdPerConversation, 1.425);
+
+    assert.equal(l3.modelBreakdown[1].model, "claude-opus-5-5-high");
+    assert.equal(l3.modelBreakdown[1].pool, "claude-gpt");
+    assert.equal(l3.modelBreakdown[1].avgUsdPerConversation, 2);
+
+    assert.equal(l3.modelBreakdown[2].model, "gemini-4-hydrogen");
+    assert.equal(l3.modelBreakdown[2].thinkingTokens, 0);
+    assert.equal(l3.modelBreakdown[2].thinkingUsd, 0);
+    assert.equal(l3.modelBreakdown[2].thinkingCostSharePct, 0);
+
+    // Markdown tables include thinking columns, modelBreakdown, topConversations, and sanitized model name
+    const md = formatQuotaAuditMarkdown(reportAll);
+    assert.ok(md.includes("**思考 Token 开销**"));
+    assert.ok(md.includes("211,000 tokens"));
+    assert.ok(md.includes("| 分类 | 会话数 | 步数 | 非缓存输入 | 缓存读取 | 输出 | 思考 Token | 思考美元 (占比) | 1× 等效美元 |"));
+    assert.ok(md.includes("| 模型池 | 涉及会话 | 步数 | 非缓存输入 | 缓存读取 | 输出 | 思考 Token | 思考美元 (占比) | 1× 等效美元 |"));
+    assert.ok(md.includes("### 按模型/思考档位成本与单会话均价"));
+    assert.ok(md.includes("### 高消耗会话 Top 10"));
+    assert.ok(md.includes("`gemini-4-neon   bad model`"), `Expected sanitized model cell in Markdown:\n${md}`);
+
+    // --pool claude-gpt filtering isolates modelBreakdown & thinking totals
+    const reportClaude = auditQuota({
+      brainRoots: [brainRoot],
+      workspace: wsDir,
+      configDir: cfgDir,
+      statePath: marksPath,
+      pool: "claude-gpt",
+      hours: 24,
+      nowMs,
+      includeSafety: false
+    });
+    assert.equal(reportClaude.layer3Billing.totalThinkingTokens, 60000);
+    assert.equal(reportClaude.layer3Billing.totalThinkingUsd, 1.2);
+    assert.equal(reportClaude.layer3Billing.thinkingCostSharePct, 60);
+    assert.equal(reportClaude.layer3Billing.modelBreakdown.length, 1);
+    assert.equal(reportClaude.layer3Billing.modelBreakdown[0].model, "claude-opus-5-5-high");
   } finally {
     fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
