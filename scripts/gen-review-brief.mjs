@@ -212,6 +212,7 @@ const CORE_LIB_ENTRIES = [
   ["context/lib/cache/usage-normalizer.js", "多厂商 Token 归一化、单对话窗口上限解析与跨会话实证 TTL 区间估计子模块"],
   ["context/lib/cache-analyzer.js", "Transcript KV-Cache 诊断引擎门面：7 桶 `contextComposition`、`subagentBreakdown`、死循环 `loopWatch`、6 类 Bust 归因（下拆 `context/lib/cache/` 子模块）"],
   ["context/lib/cache-simulator.js", "离线策略回放引擎（devtools）：对比 9 套策略（`observed`、`ttl-5m`、`ttl-1h`、`cold-boundary-compact`、`cutoff-strict/balanced/relaxed`、`keepalive-1x/unlimited`）"],
+  ["context/lib/ignore-rules.js", "零依赖 `.antigravityignore` 线性解析与段级通配匹配器（支持注释、目录尾 `/`、根锚定、`*`/`**`/`?`、`!` 反向放行与 64 KiB 有界缓存）"],
   ["context/lib/repo-skeleton.js", "`git HEAD` 缓存的核心依赖枢纽扫描（JS/TS + JSONC `tsconfig` `paths`、Python、Rust、Go `go.mod`、Vue/Svelte、Dart、Java）"],
   ["context/lib/json-crusher.js", "零依赖可逆 JSON/JSONL 结构化粉碎器：提取 Schema/空值统计 + 首尾样本 + 异常项，附带 FTS5 `sourceId`"],
   ["context/lib/tools.js", "`agy-dart_context` 8 个 MCP 工具实现；`dedup: true`、`smartCrushJson`、`featureRoi`、生效配置诊断与 `<= 8.8 KB` UTF-8 封顶"],

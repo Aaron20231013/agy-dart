@@ -34,6 +34,7 @@
     "context/lib/cache/transcript-locator.js",
     "context/lib/cache/usage-normalizer.js",
     "context/lib/cache-analyzer.js",
+    "context/lib/ignore-rules.js",
     "context/lib/repo-skeleton.js",
     "context/lib/stable-json.js",
     "context/lib/security.js",

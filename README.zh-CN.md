@@ -79,13 +79,13 @@ Antigravity 偶尔会在后台反复重审长对话，悄悄把 5 小时额度�
 **Windows（PowerShell）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.6/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.7/install.ps1 | iex
 ```
 
 **macOS / Linux：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.6/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.7/install.sh | sh
 ```
 
 ### 方法二：直接发给 Antigravity 帮你装
@@ -93,13 +93,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.1
 复制下面这句发给 Antigravity 就行：
 
 ```text
-请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.10.6 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
+请将 https://github.com/zou172866/Antigravity-agy-dart.git 的 v1.10.7 标签克隆到临时目录，运行其中的 scripts/install.mjs install 完成全局安装并跑 doctor 自检（Windows 如未安装 rg 请同时传 --install-rg）。
 ```
 
 ### 方法三：克隆仓库自定义安装
 
 ```powershell
-git clone --branch v1.10.6 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.10.7 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell（加 -InstallRg 可顺手自动安装快速搜索工具 rg）
@@ -165,6 +165,11 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## 更新日志
+
+### v1.10.7
+- **全链路接入 `.antigravityignore` 边界隔离**：新增零依赖线性规则模块 `context/lib/ignore-rules.js`（支持 `#` 注释、目录尾 `/`、根锚定、`*`/`**`/`?` 通配、`!` 反向放行与 64 KiB 有界缓存），同步接入 `fast/session-start.mjs` 启动布局与子目录清单扫描、`context/lib/repo-skeleton.js` 源码热点采集与 `repo_cache` 指纹自动失效、以及 `fast/mcp-server.mjs` 的 `batch_search` 四条路径（`rg --ignore-file`、Node 回退、`glob`、`fuzzy` 与工作树指纹缓存），并保留单文件隔离拷贝降级能力。
+- **修复 Windows `run_checks` 误走 `cmd.exe` 截断引号问题**：在 `fast/mcp-server.mjs` 新增按目录 `PATHEXT` 优先级解析原生 `.exe` 的直派通道（排除 `.cmd`/`.bat`/`.ps1` 包装脚本、内建命令与 0 字节 `WindowsApps` 占位符）；当单条命令含引号内 `\"`、单引号、`^`/`%` 或引号内换行时直接以 `shell: false` 原生 `argv` 拉起（并为 `python*.exe` 自动补充 UTF-8 输出环境变量），消除 `cmd.exe` 提前闭合引号导致的管道误解析与脏文件残留。
+- **消除 `PreToolUse` 对 PowerShell 统计管道与循环变量的误拦**：`hooks/pre-tool-use.mjs` 的 `checkShellDump` 限流白名单补齐 `Measure-Object`、`measure`、`Group-Object` 与括号后标量属性（`.Lines`/`.Count`/`.Length`），放行被变量赋值捕获或管道过滤包裹的 `$_.FullName`、`$f`、`$_` 动态循环变量，同时完整保留敏感文件守卫与无限制 `cat` / `Get-Content` 倾倒拦截。
 
 ### v1.10.6
 - **瘦身默认运行期安装包（`quota-audit` 退回 `--with-devtools`）**：将 `scripts/quota-audit.mjs` 迁回 `devtoolsFiles`，移除运行期独立的 `context/lib/custom-agent-audit.js`（回归 `scripts/cache-audit.mjs`）并精简 `skills/agy-dart/SKILL.md` 中的冗余查账段落，保持默认安装包精简（`runtime=80`、`devtools=8`），同时完整保留 `v1.10.5` 的思考 Token 归因、`modelBreakdown` 与 `thinking_burn` 告警功能。

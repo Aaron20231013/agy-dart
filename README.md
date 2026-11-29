@@ -79,13 +79,13 @@ Requires **Node.js 22.16+ (22.x) or Node.js 24+**. Zero third-party packages —
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.6/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.7/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.6/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.10.7/install.sh | sh
 ```
 
 ### Option 2: Let Antigravity install it
@@ -93,13 +93,13 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-dart/v1.1
 Send this to Antigravity:
 
 ```text
-Clone tag v1.10.6 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
+Clone tag v1.10.7 of https://github.com/zou172866/Antigravity-agy-dart.git to a temp folder, run `node scripts/install.mjs install` (add `--install-rg` on Windows if `rg` is missing), and confirm `doctor` passes.
 ```
 
 ### Option 3: Clone & install with custom flags
 
 ```powershell
-git clone --branch v1.10.6 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
+git clone --branch v1.10.7 --depth 1 https://github.com/zou172866/Antigravity-agy-dart.git
 cd Antigravity-agy-dart
 
 # Windows PowerShell (optional -InstallRg auto-installs ripgrep)
@@ -165,6 +165,11 @@ node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy
 ---
 
 ## Changelog
+
+### v1.10.7
+- **End-to-end `.antigravityignore` boundary enforcement**: Added zero-dependency linear matcher `context/lib/ignore-rules.js` (supporting `#` comments, `\ ` / `\#` / `\!` escapes, trailing `/` directory-only rules, root-anchored `/` rules, `*`/`**`/`?` globs, `!` negations, and a 64 KiB bounded cache) and wired it into `fast/session-start.mjs` layout/manifest snapshots, `context/lib/repo-skeleton.js` hotspot collection + `repo_cache` fingerprint invalidation, and all 4 `batch_search` paths in `fast/mcp-server.mjs` (`rg --ignore-file`, Node fallback, `glob`, `fuzzy`, plus worktree fingerprint invalidation), with fail-open dynamic imports for standalone isolated copies.
+- **Windows `run_checks` direct native `.exe` spawning**: Added `PATHEXT`-ordered native `.exe` resolution (excluding `.cmd`/`.bat`/`.ps1` shims, `cmd` builtins, and 0-byte `WindowsApps` aliases) and linear single-command `argv` tokenization in `fast/mcp-server.mjs` so commands with escaped quotes (`\"`), single quotes, `^`/`%`, or quoted newlines bypass `cmd.exe` quote-splitting/redirection corruption (`shell: false`, with automatic UTF-8 env defaults for `python*.exe`).
+- **Smarter PowerShell `PreToolUse` shell-dump guards**: Extended `hooks/pre-tool-use.mjs` (`inspectCommand`) to recognize `Measure-Object` / `measure` / `Group-Object` and scalar property reads (`.Lines`/`.Count`/`.Length`) as bounded outputs, and exempted PowerShell loop variables (`$_.FullName`, `$f`, `$_`) inside variable-assignment captures or filtered pipelines while keeping raw file dumps and sensitive-file guards enforced.
 
 ### v1.10.6
 - **Leaner default runtime footprint (`quota-audit` moved back to `--with-devtools`)**: Moved `scripts/quota-audit.mjs` back to `devtoolsFiles`, removed the standalone runtime `context/lib/custom-agent-audit.js` module (consolidated back into `scripts/cache-audit.mjs`), and trimmed the extra `quota-audit` block from `skills/agy-dart/SKILL.md` so default installs stay lean (`runtime=80`, `devtools=8`) while retaining all `v1.10.5` thinking-token attribution, `modelBreakdown`, and `thinking_burn` alert features.

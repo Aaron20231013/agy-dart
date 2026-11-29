@@ -1503,7 +1503,17 @@ function parseLeadingLooseGitSubcommand(cmd) {
   return null;
 }
 
-function inspectSingleCommandSegment({ commandLine, cwd, sessionId, shellDumpMaxBytes, sensitiveGuardMode, secMod }) {
+const PS_LOOP_VAR_TARGET_RE = /^\$(?:_|[A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+
+function inspectSingleCommandSegment({
+  commandLine,
+  cwd,
+  sessionId,
+  shellDumpMaxBytes,
+  sensitiveGuardMode,
+  secMod,
+  parentContext = null
+}) {
   const cleanCmd = cleanStringArg(commandLine);
   if (!cleanCmd) return { shouldDeny: false };
 
@@ -1597,11 +1607,18 @@ function inspectSingleCommandSegment({ commandLine, cwd, sessionId, shellDumpMax
     }
 
     const hasLimiter =
-      /(-Head|-TotalCount|-First|-Tail)\s+\d+/i.test(unquotedNoStderr) ||
-      /\|\s*(head|Select-Object|select\s+(-[a-zA-Z]+\s+)*-First|more|Out-Null|Set-Content|Out-File)\b/i.test(unquotedNoStderr) ||
-      />\s*[^>]/i.test(unquotedNoStderr);
+      /(-Head|-TotalCount|-First|-Tail|-Last)\s+\d+/i.test(unquotedNoStderr) ||
+      /\|\s*(head|tail|Select-Object|select\s+(-[a-zA-Z]+\s+)*-(?:First|Last|Index)|Measure-Object|measure|Group-Object|group|more|Out-Null|Set-Content|Add-Content|Out-File)\b/i.test(
+        unquotedNoStderr
+      ) ||
+      />\s*[^>]/i.test(unquotedNoStderr) ||
+      Boolean(parentContext?.isScalarOutput || parentContext?.isOuterLimitedPipe);
 
     if (hasLimiter) return { shouldDeny: false };
+
+    const hasFilteredLoopPipe =
+      /\|\s*(Select-String|sls)\b/i.test(unquotedNoStderr) ||
+      Boolean(parentContext?.hasOuterSummaryLimiter);
 
     let cumulativeNonExemptBytes = 0;
     for (const rawTarget of rawTargets) {
@@ -1645,6 +1662,13 @@ function inspectSingleCommandSegment({ commandLine, cwd, sessionId, shellDumpMax
       } catch {}
 
       if (!checked) {
+        const candidateVar = (cleanTarget || rawTarget || "").trim();
+        if (
+          PS_LOOP_VAR_TARGET_RE.test(candidateVar) &&
+          (parentContext?.isCapturedExpr || hasFilteredLoopPipe)
+        ) {
+          continue;
+        }
         return {
           shouldDeny: true,
           reason:
@@ -1705,12 +1729,17 @@ function extractBalancedParens(str, openParenIdx) {
 function extractNestedShellCommands(seg) {
   const nested = [];
   if (!seg || typeof seg !== "string") return nested;
+  const pushNested = (inner, ctx = null) => {
+    if (inner && inner !== seg) {
+      nested.push({ command: inner, ctx });
+    }
+  };
 
   // 1. Inline cmd.exe `/c ...`
   const cmdMatch = /^(?:.*[\\/])?cmd(?:\.exe)?\s+(?:\/[dDsSqQ]\s+)*\/[cC]\s+([\s\S]+)$/i.exec(seg);
   if (cmdMatch && cmdMatch[1]) {
     const inner = unquoteShellScriptArg(cmdMatch[1]);
-    if (inner && inner !== seg) nested.push(inner);
+    pushNested(inner);
   }
 
   // 2. Inline PowerShell / POSIX shell `-Command` / `-c`
@@ -1735,7 +1764,7 @@ function extractNestedShellCommands(seg) {
       if ((isPs && (lowerTok === "-command" || lowerTok === "-c")) || (!isPs && tok === "-c")) {
         const rawRest = seg.slice(pos).trim();
         const inner = unquoteShellScriptArg(rawRest);
-        if (inner && inner !== seg) nested.push(inner);
+        pushNested(inner);
         break;
       }
       if (isPs && psValFlags.has(lowerTok)) {
@@ -1772,7 +1801,7 @@ function extractNestedShellCommands(seg) {
         if (seg[j] === "$" && seg[j + 1] === "(") {
           const sub = extractBalancedParens(seg, j + 1);
           if (sub) {
-            if (sub.inner) nested.push(sub.inner);
+            if (sub.inner) pushNested(sub.inner);
             j = sub.endIdx;
             continue;
           }
@@ -1785,7 +1814,7 @@ function extractNestedShellCommands(seg) {
     if (ch === "$" && seg[i + 1] === "(") {
       const sub = extractBalancedParens(seg, i + 1);
       if (sub) {
-        if (sub.inner) nested.push(sub.inner);
+        if (sub.inner) pushNested(sub.inner);
         i = sub.endIdx;
         continue;
       }
@@ -1793,7 +1822,24 @@ function extractNestedShellCommands(seg) {
     if (ch === "(") {
       const sub = extractBalancedParens(seg, i);
       if (sub) {
-        if (sub.inner) nested.push(sub.inner);
+        if (sub.inner) {
+          const beforeParen = seg.slice(0, i);
+          const afterParen = seg.slice(sub.endIdx);
+          const isScalarOutput = /^\s*\.(?:Count|Length|Lines|LongLength)\b/i.test(afterParen);
+          const isOuterLimitedPipe =
+            /^\s*\|\s*(?:head|tail|Select-Object|select\s+(?:-[a-zA-Z]+\s+)*-(?:First|Last|Index)|Measure-Object|measure|Group-Object|group|more|Out-Null|Set-Content|Add-Content|Out-File)\b/i.test(
+              afterParen
+            );
+          const isCapturedExpr =
+            isScalarOutput ||
+            isOuterLimitedPipe ||
+            /(?:^|[;{])\s*\$[A-Za-z_][A-Za-z0-9_]*\s*=\s*@?\s*$/.test(beforeParen) ||
+            /(?:::[A-Za-z_][A-Za-z0-9_]*|\.[A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*$/.test(beforeParen) ||
+            /^\s*(?:\.[A-Za-z_][A-Za-z0-9_]*\s*\(|\[|-(?:c|i)?(?:match|notmatch|like|notlike|eq|ne|contains|in)\b)/i.test(
+              afterParen
+            );
+          pushNested(sub.inner, { isScalarOutput, isOuterLimitedPipe, isCapturedExpr });
+        }
         i = sub.endIdx;
         continue;
       }
@@ -1804,11 +1850,25 @@ function extractNestedShellCommands(seg) {
   return nested;
 }
 
-function inspectCommandRecursive({ commandLine, cwd, sessionId, shellDumpMaxBytes, effSensMode, secMod, depth }) {
+function inspectCommandRecursive({
+  commandLine,
+  cwd,
+  sessionId,
+  shellDumpMaxBytes,
+  effSensMode,
+  secMod,
+  depth,
+  parentContext = null
+}) {
   if (!commandLine || typeof commandLine !== "string" || depth > 3) {
     return { shouldDeny: false };
   }
   const cleanCmd = cleanStringArg(commandLine);
+  const unquotedFull = stripQuotedCommandLiterals(cleanCmd);
+  const hasOuterSummaryLimiter =
+    /\|\s*(?:Measure-Object|measure|Group-Object|group|Select-Object\s+[^|;\r\n]*-(?:First|Last|Index)|select\s+[^|;\r\n]*-(?:First|Last|Index)|Out-Null|Set-Content|Out-File)\b/i.test(
+      unquotedFull
+    );
   const segments = splitTopLevelCommandSegments(cleanCmd);
   if (segments.length === 0) return { shouldDeny: false };
 
@@ -1825,27 +1885,36 @@ function inspectCommandRecursive({ commandLine, cwd, sessionId, shellDumpMaxByte
       }
       continue;
     }
+    const segContext = parentContext
+      ? { ...parentContext, hasOuterSummaryLimiter: Boolean(parentContext.hasOuterSummaryLimiter || hasOuterSummaryLimiter) }
+      : { hasOuterSummaryLimiter };
     const res = inspectSingleCommandSegment({
       commandLine: seg,
       cwd: activeCwd,
       sessionId,
       shellDumpMaxBytes,
       sensitiveGuardMode: effSensMode,
-      secMod
+      secMod,
+      parentContext: segContext
     });
     if (res.shouldDeny) return res;
 
     if (depth < 3) {
       const nestedCmds = extractNestedShellCommands(seg);
-      for (const nestedCmd of nestedCmds) {
+      for (const nestedItem of nestedCmds) {
+        const mergedCtx = {
+          ...(nestedItem.ctx || {}),
+          hasOuterSummaryLimiter: Boolean(segContext.hasOuterSummaryLimiter || nestedItem.ctx?.isOuterLimitedPipe)
+        };
         const nestedRes = inspectCommandRecursive({
-          commandLine: nestedCmd,
+          commandLine: nestedItem.command,
           cwd: activeCwd,
           sessionId,
           shellDumpMaxBytes,
           effSensMode,
           secMod,
-          depth: depth + 1
+          depth: depth + 1,
+          parentContext: mergedCtx
         });
         if (nestedRes.shouldDeny) return nestedRes;
       }
