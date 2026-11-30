@@ -215,14 +215,17 @@ code {
   }
 }
 
-/* Hide Star, Language switcher & Section jump strip (clean header, keep Theme & Refresh) */
+/* Hide Star, Language switcher, Theme toggle, Refresh & Section jump strip */
 #github-star-link,
 #lang-toggle,
+#theme-toggle-btn,
+#refresh-btn,
+.header-actions,
 .section-jump-strip {
   display: none !important;
 }
 
-/* Sticky Top Header — compact narrow-pane layout (3 clean rows; 2 rows on >=460px) */
+/* Sticky Top Header — compact two-row layout */
 .topbar {
   background: var(--topbar-bg);
   backdrop-filter: blur(8px);
@@ -243,42 +246,6 @@ code {
 
 .topbar-pills {
   gap: 6px;
-}
-
-.header-actions {
-  gap: 4px;
-  margin-left: auto;
-}
-
-.topbar-row:has(.topbar-pills) {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  gap: 5px 6px;
-}
-
-.topbar-row:has(.topbar-pills) > .topbar-pills {
-  display: contents;
-}
-
-.topbar-row:has(.topbar-pills) #toggle-active-btn {
-  grid-column: 1;
-  grid-row: 1;
-  justify-self: start;
-}
-
-.topbar-row:has(.topbar-pills) > .header-actions {
-  grid-column: 2;
-  grid-row: 1;
-  justify-self: end;
-  margin-left: 0;
-}
-
-.topbar-row:has(.topbar-pills) #kv-keepalive-group {
-  grid-column: 1 / -1;
-  grid-row: 2;
-  justify-self: start;
-  max-width: 100%;
 }
 
 .topbar .app-title {
@@ -1407,24 +1374,6 @@ code {
 
   :root:not([data-theme="mocha"]) .accordion-body {
     padding: 0 16px 16px;
-  }
-}
-
-/* Restore single-row controls bar once pane is wide enough for Active + Keepalive + Actions */
-@container dashboard (min-width: 460px) {
-  .topbar-row:has(.topbar-pills) {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .topbar-row:has(.topbar-pills) > .topbar-pills {
-    display: inline-flex;
-  }
-
-  .topbar-row:has(.topbar-pills) > .header-actions {
-    margin-left: auto;
   }
 }
 
