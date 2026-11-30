@@ -215,28 +215,30 @@ code {
   }
 }
 
-/* Hide Star & Language switcher (clean header, keep Theme & Refresh) */
+/* Hide Star, Language switcher & Section jump strip (clean header, keep Theme & Refresh) */
 #github-star-link,
-#lang-toggle {
-  display: none;
+#lang-toggle,
+.section-jump-strip {
+  display: none !important;
 }
 
-/* Sticky Top Header — adapted for v1.9+/v1.10+ two-row layout with section jump strip */
+/* Sticky Top Header — compact narrow-pane layout (3 clean rows; 2 rows on >=460px) */
 .topbar {
   background: var(--topbar-bg);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border);
   box-shadow: var(--topbar-shadow);
-  padding: 8px 12px;
-  gap: 6px;
+  padding: 7px 12px;
+  gap: 5px;
 }
 
 .topbar-row {
-  gap: 6px 8px;
+  gap: 5px 6px;
 }
 
 .brand-group {
-  gap: 6px;
+  gap: 4px;
+  flex: 1 1 auto;
 }
 
 .topbar-pills {
@@ -248,54 +250,69 @@ code {
   margin-left: auto;
 }
 
-.app-title {
-  font-size: 13px;
+.topbar-row:has(.topbar-pills) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 5px 6px;
+}
+
+.topbar-row:has(.topbar-pills) > .topbar-pills {
+  display: contents;
+}
+
+.topbar-row:has(.topbar-pills) #toggle-active-btn {
+  grid-column: 1;
+  grid-row: 1;
+  justify-self: start;
+}
+
+.topbar-row:has(.topbar-pills) > .header-actions {
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: end;
+  margin-left: 0;
+}
+
+.topbar-row:has(.topbar-pills) #kv-keepalive-group {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  justify-self: start;
+  max-width: 100%;
+}
+
+.topbar .app-title {
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: 0;
   color: var(--text-primary);
 }
 
-.version-tag {
-  font-size: 11px;
-  padding: 1px 5px;
+.topbar .version-tag {
+  font-size: 10px;
+  padding: 1px 4px;
   background: var(--bg-card);
   border-color: var(--border);
   color: var(--text-muted);
   border-radius: var(--radius-sm);
 }
 
-.version-check-btn {
-  min-height: 22px;
-  padding: 1px 6px;
+.topbar .version-check-btn {
+  min-height: 20px;
+  padding: 1px 5px;
   border-radius: var(--radius-sm);
   background: var(--bg-card);
   border-color: var(--border);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 10.5px;
   transition: background-color 150ms var(--ease-ui), border-color 150ms var(--ease-ui), color 150ms var(--ease-ui);
 }
 
-.brand-group #auto-update-install-btn {
-  min-height: 22px;
-  padding: 1px 6px;
-  font-size: 11px;
-  border-radius: var(--radius-sm);
-}
-
-.section-jump-strip {
-  height: 22px;
-  background: var(--bg-subtle);
-  border-color: var(--border);
-}
-
-.section-jump-thumb {
-  height: 16px;
-  box-shadow: var(--shadow-xs);
-}
-
-.section-jump-chip {
-  height: 16px;
+.topbar .brand-group #auto-update-install-btn {
+  min-height: 20px;
+  padding: 1px 5px;
   font-size: 10.5px;
+  border-radius: var(--radius-sm);
 }
 
 .update-banner {
@@ -1247,10 +1264,27 @@ code {
 @container dashboard (min-width: 420px) {
   .topbar {
     padding: 10px 16px;
+    gap: 6px;
   }
 
-  .app-title {
+  .brand-group {
+    gap: 6px;
+  }
+
+  .topbar .app-title {
     font-size: 14px;
+  }
+
+  .topbar .version-tag {
+    font-size: 11px;
+    padding: 1px 5px;
+  }
+
+  .topbar .version-check-btn,
+  .topbar .brand-group #auto-update-install-btn {
+    min-height: 22px;
+    padding: 1px 6px;
+    font-size: 11px;
   }
 
   .icon-btn {
@@ -1373,6 +1407,24 @@ code {
 
   :root:not([data-theme="mocha"]) .accordion-body {
     padding: 0 16px 16px;
+  }
+}
+
+/* Restore single-row controls bar once pane is wide enough for Active + Keepalive + Actions */
+@container dashboard (min-width: 460px) {
+  .topbar-row:has(.topbar-pills) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .topbar-row:has(.topbar-pills) > .topbar-pills {
+    display: inline-flex;
+  }
+
+  .topbar-row:has(.topbar-pills) > .header-actions {
+    margin-left: auto;
   }
 }
 
