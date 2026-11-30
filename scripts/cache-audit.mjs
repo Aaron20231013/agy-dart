@@ -12,15 +12,22 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import {
+  auditSafetyMonitor,
+  formatSafetyAuditMarkdown
+} from "../context/lib/safety-monitor-audit.js";
 import { sha256Hex, stableSortObject, stableStringify } from "../context/lib/stable-json.js";
 
 const DEFAULT_TIMEOUT_MS = 4000;
 const SINGLE_RULE_WARN_TOKENS = 1500;
+const SINGLE_RULE_TRUNCATE_BYTES = 24000;
+const RULES_AGGREGATE_BUDGET_TOKENS = 20000;
 const TOTAL_PREFIX_WARN_TOKENS = 6000;
 const SINGLE_SKILL_FRONTMATTER_WARN_TOKENS = 250;
 const SINGLE_SKILL_BODY_WARN_TOKENS = 3000;
 const TOTAL_SKILLS_FRONTMATTER_WARN_TOKENS = 2000;
 const MCP_SCHEMA_WARN_TOKENS = 3000;
+const VALID_RULE_TRIGGERS = new Set(["always_on", "model_decision", "glob", "manual"]);
 const SKILL_AUX_DIR_NAMES = Object.freeze(["examples", "references", "resources", "scripts"]);
 
 const PENALTY_WEIGHTS = Object.freeze({
@@ -38,6 +45,7 @@ const PENALTY_CAPS = Object.freeze({
 const KNOWN_HOOK_EVENTS = new Set([
   "SessionStart",
   "PreInvocation",
+  "PostInvocation",
   "PreToolUse",
   "PostToolUse",
   "Stop",
@@ -47,7 +55,7 @@ const KNOWN_HOOK_EVENTS = new Set([
   "Notification"
 ]);
 
-const MID_SESSION_EVENTS = new Set(["PreInvocation", "PreToolUse", "PostToolUse"]);
+const MID_SESSION_EVENTS = new Set(["PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse"]);
 const TOOL_MATCHER_EVENTS = new Set(["PreToolUse", "PostToolUse"]);
 
 const LEGACY_CONFLICTS_WITH_AGY_DART = Object.freeze([
@@ -359,7 +367,7 @@ function parseMappingEntry(trimmed) {
   return { key, rawVal };
 }
 
-function validateYamlFrontmatter(inner) {
+function validateYamlFrontmatter(inner, { mode = "skill" } = {}) {
   const lines = String(inner || "").split(/\r?\n/);
   const topLevelKeys = new Set();
   const containerStack = [{ kind: "mapping", indent: 0, keys: topLevelKeys }];
@@ -542,14 +550,16 @@ function validateYamlFrontmatter(inner) {
   if (topLevelKeys.size === 0) {
     return { ok: false, topLevelKeys };
   }
-  const hasSkillMetaKey = [...topLevelKeys].some((k) => SKILL_FRONTMATTER_REQUIRED_ANY_KEYS.has(k));
-  if (!hasSkillMetaKey) {
-    return { ok: false, topLevelKeys };
+  if (mode === "skill") {
+    const hasSkillMetaKey = [...topLevelKeys].some((k) => SKILL_FRONTMATTER_REQUIRED_ANY_KEYS.has(k));
+    if (!hasSkillMetaKey) {
+      return { ok: false, topLevelKeys };
+    }
   }
   return { ok: true, topLevelKeys };
 }
 
-export function splitFrontmatter(markdown) {
+export function splitFrontmatter(markdown, options = {}) {
   const raw = String(markdown || "");
   const normalized = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
   const match = normalized.match(
@@ -559,7 +569,7 @@ export function splitFrontmatter(markdown) {
     return { frontmatter: "", body: normalized, hasFrontmatter: false };
   }
   const frontmatter = match[0];
-  const validation = validateYamlFrontmatter(match[1]);
+  const validation = validateYamlFrontmatter(match[1], options);
   if (!validation.ok) {
     return { frontmatter: "", body: normalized, hasFrontmatter: false };
   }
@@ -713,15 +723,17 @@ function listSkillFiles(skillsRoot) {
   return out;
 }
 
-function discoverPlugins(configDir, workspaceDir) {
+function discoverPlugins(configDir, workspaceDir, { workspaceOnly = false } = {}) {
   const disabledSet = new Set();
-  const cfgPath = path.join(configDir, "config.json");
-  if (isFile(cfgPath)) {
-    const parsed = safeReadJson(cfgPath);
-    if (parsed.ok && parsed.data && typeof parsed.data.plugins === "object" && parsed.data.plugins !== null) {
-      for (const [key, val] of Object.entries(parsed.data.plugins)) {
-        if (val && typeof val === "object" && val.enabled === false) {
-          disabledSet.add(key);
+  if (!workspaceOnly) {
+    const cfgPath = path.join(configDir, "config.json");
+    if (isFile(cfgPath)) {
+      const parsed = safeReadJson(cfgPath);
+      if (parsed.ok && parsed.data && typeof parsed.data.plugins === "object" && parsed.data.plugins !== null) {
+        for (const [key, val] of Object.entries(parsed.data.plugins)) {
+          if (val && typeof val === "object" && val.enabled === false) {
+            disabledSet.add(key);
+          }
         }
       }
     }
@@ -747,8 +759,13 @@ function discoverPlugins(configDir, workspaceDir) {
       if (seenPluginDirs.has(dirKey)) continue;
       seenPluginDirs.add(dirKey);
       let pluginName = ent.name;
-      const manifestPath = path.join(dir, "plugin.json");
-      if (isFile(manifestPath)) {
+      const manifestCandidates = [
+        path.join(dir, ".antigravity-plugin", "plugin.json"),
+        path.join(dir, ".gemini-plugin", "plugin.json"),
+        path.join(dir, "plugin.json")
+      ];
+      const manifestPath = manifestCandidates.find((p) => isFile(p)) || "";
+      if (manifestPath) {
         const mf = safeReadJson(manifestPath);
         if (mf.ok && typeof mf.data?.name === "string" && mf.data.name.trim()) {
           pluginName = mf.data.name.trim();
@@ -769,7 +786,9 @@ function discoverPlugins(configDir, workspaceDir) {
     }
   };
 
-  scanRoot(path.join(configDir, "plugins"), "plugin", true);
+  if (!workspaceOnly) {
+    scanRoot(path.join(configDir, "plugins"), "plugin", true);
+  }
   scanRoot(path.join(workspaceDir, ".agents", "plugins"), "workspace-plugin", false);
 
   return { activePlugins, disabledPlugins };
@@ -779,7 +798,7 @@ function discoverPlugins(configDir, workspaceDir) {
  * Check 1: Turn-0 Rules & Skill YAML Frontmatter Prefix Audit
  * ========================================================================== */
 
-function scanAndAuditSkills(configDir, workspaceDir, activePlugins, findings, seen = new Set()) {
+function scanAndAuditSkills(configDir, workspaceDir, activePlugins, findings, seen = new Set(), { workspaceOnly = false } = {}) {
   const skillItems = [];
 
   const addSkillFile = ({ skillName, path: filePath }, scope, { legacyPath = false } = {}) => {
@@ -823,8 +842,10 @@ function scanAndAuditSkills(configDir, workspaceDir, activePlugins, findings, se
   };
 
   // Global configDir skills
-  for (const s of listSkillFiles(path.join(configDir, "skills"))) {
-    addSkillFile(s, "global");
+  if (!workspaceOnly) {
+    for (const s of listSkillFiles(path.join(configDir, "skills"))) {
+      addSkillFile(s, "global");
+    }
   }
 
   // Active plugin skills (both global & workspace plugins)
@@ -877,16 +898,18 @@ function scanAndAuditSkills(configDir, workspaceDir, activePlugins, findings, se
     ".agents/skills/"
   );
 
-  const cfgBase = path.basename(configDir);
-  const isStandardConfigDir = process.platform === "win32" ? cfgBase.toLowerCase() === "config" : cfgBase === "config";
-  if (isStandardConfigDir) {
-    scanLegacySkillsRoot(
-      path.join(path.dirname(configDir), "antigravity", "skills"),
-      "global-legacy",
-      "global:antigravity/skills",
-      "antigravity/skills/",
-      "~/.gemini/config/skills/"
-    );
+  if (!workspaceOnly) {
+    const cfgBase = path.basename(configDir);
+    const isStandardConfigDir = process.platform === "win32" ? cfgBase.toLowerCase() === "config" : cfgBase === "config";
+    if (isStandardConfigDir) {
+      scanLegacySkillsRoot(
+        path.join(path.dirname(configDir), "antigravity", "skills"),
+        "global-legacy",
+        "global:antigravity/skills",
+        "antigravity/skills/",
+        "~/.gemini/config/skills/"
+      );
+    }
   }
 
   // Rank descending by Turn-0 frontmatter tokens, then bodyTokens desc, then deterministic path tie-break
@@ -989,13 +1012,85 @@ function scanAndAuditSkills(configDir, workspaceDir, activePlugins, findings, se
   };
 }
 
-function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings) {
+function listWorkspaceAncestorDirs(workspaceDir) {
+  const start = path.resolve(workspaceDir);
+  const chain = [start];
+  let cur = start;
+  let foundGit = false;
+  try {
+    if (fs.existsSync(path.join(cur, ".git"))) {
+      foundGit = true;
+    }
+  } catch {}
+  for (let depth = 0; !foundGit && depth < 10; depth++) {
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) break;
+    chain.push(parent);
+    try {
+      if (fs.existsSync(path.join(parent, ".git"))) {
+        foundGit = true;
+        break;
+      }
+    } catch {}
+    cur = parent;
+  }
+  return foundGit ? chain : [start];
+}
+
+function parseRuleFrontmatterMeta(frontmatterText) {
+  const lines = String(frontmatterText || "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .filter((l) => !/^---[ \t]*$|^\.\.\.[ \t]*$/.test(l));
+  let hasTriggerKey = false;
+  let trigger = "";
+  let description = "";
+  const stripQuotes = (s) => {
+    const t = s.trim();
+    if (t.length >= 2 && ((t[0] === '"' && t[t.length - 1] === '"') || (t[0] === "'" && t[t.length - 1] === "'"))) {
+      return t.slice(1, -1).trim();
+    }
+    return t;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trigMatch = line.match(/^trigger\s*:\s*(.*)$/i);
+    if (trigMatch) {
+      hasTriggerKey = true;
+      trigger = stripQuotes(trigMatch[1].replace(/\s+#.*$/, "")).toLowerCase();
+      continue;
+    }
+    const descMatch = line.match(/^description\s*:\s*(.*)$/i);
+    if (descMatch) {
+      const rest = descMatch[1].trim();
+      if (rest === ">" || rest === ">-" || rest === "|" || rest === "|-") {
+        const block = [];
+        for (let j = i + 1; j < lines.length; j++) {
+          if (/^[ \t]+/.test(lines[j])) {
+            block.push(lines[j].trim());
+            i = j;
+          } else {
+            break;
+          }
+        }
+        description = block.join(" ").trim();
+      } else {
+        description = stripQuotes(rest);
+      }
+    }
+  }
+  return { hasTriggerKey, trigger, description };
+}
+
+function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings, { workspaceOnly = false } = {}) {
   const seen = new Set();
   const ruleItems = [];
+  const onDemandRules = [];
+  let invalidRuleCount = 0;
 
-  const addRuleFile = (filePath, scope, baseDir) => {
+  const addRuleFile = (filePath, scope, baseDir, { isStandalone = false } = {}) => {
     if (!isFile(filePath)) return;
-    const key = normalizePathKey(filePath);
+    const key = canonicalPathKey(filePath);
     if (seen.has(key)) return;
     seen.add(key);
 
@@ -1005,24 +1100,125 @@ function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings) {
     } catch {
       return;
     }
-    const stats = measureTextStats(text);
+    const fullStats = measureTextStats(text);
     const displayName = toPosixDisplay(filePath, baseDir);
+    const baseUpper = path.basename(filePath).toUpperCase();
+    const isUnconditionalDoc =
+      isStandalone ||
+      baseUpper === "AGENTS.MD" ||
+      baseUpper === "GEMINI.MD" ||
+      baseUpper === "CLAUDE.MD";
+
+    let trigger = "always_on";
+    let loadMode = "always_on";
+    let turn0Stats = fullStats;
+    let invalidTrigger = false;
+
+    if (!isUnconditionalDoc) {
+      const fm = splitFrontmatter(text, { mode: "rule" });
+      if (fm.hasFrontmatter) {
+        const meta = parseRuleFrontmatterMeta(fm.frontmatter);
+        if (!meta.hasTriggerKey || !VALID_RULE_TRIGGERS.has(meta.trigger)) {
+          invalidTrigger = true;
+          trigger = meta.trigger || "missing";
+          loadMode = "invalid";
+          turn0Stats = { bytes: 0, chars: 0, cjkChars: 0, tokens: 0, sha256: fullStats.sha256 };
+        } else {
+          trigger = meta.trigger;
+          loadMode = meta.trigger;
+          if (meta.trigger === "model_decision") {
+            const pointerText = meta.description ? `${displayName}: ${meta.description}` : displayName;
+            turn0Stats = measureTextStats(pointerText);
+          } else if (meta.trigger === "glob" || meta.trigger === "manual") {
+            turn0Stats = { bytes: 0, chars: 0, cjkChars: 0, tokens: 0, sha256: fullStats.sha256 };
+          }
+        }
+      }
+    }
+
+    if (invalidTrigger) {
+      invalidRuleCount += 1;
+      findings.push({
+        severity: "warn",
+        code: "invalid_rule_trigger",
+        category: "prefix",
+        target: `${scope}:${displayName}`,
+        message: `Rule '${displayName}' has YAML frontmatter with missing or invalid trigger ('${trigger}'); Antigravity silently drops rules without a valid trigger (always_on, model_decision, glob, manual).`,
+        recommendation: `Set 'trigger: always_on', 'trigger: model_decision' (with description), 'trigger: glob', or 'trigger: manual' in '${displayName}' frontmatter.`
+      });
+      onDemandRules.push({
+        kind: "rule_invalid",
+        scope,
+        name: displayName,
+        path: path.resolve(filePath),
+        trigger,
+        bodyBytes: fullStats.bytes,
+        bodyTokens: fullStats.tokens,
+        sha256: fullStats.sha256
+      });
+      return;
+    }
+
+    if (loadMode === "glob" || loadMode === "manual") {
+      onDemandRules.push({
+        kind: "rule_on_demand",
+        scope,
+        name: displayName,
+        path: path.resolve(filePath),
+        trigger,
+        bodyBytes: fullStats.bytes,
+        bodyTokens: fullStats.tokens,
+        sha256: fullStats.sha256
+      });
+      return;
+    }
+
+    if (loadMode === "model_decision") {
+      onDemandRules.push({
+        kind: "rule_on_demand",
+        scope,
+        name: displayName,
+        path: path.resolve(filePath),
+        trigger,
+        bodyBytes: fullStats.bytes,
+        bodyTokens: fullStats.tokens,
+        sha256: fullStats.sha256
+      });
+    }
+
     ruleItems.push({
       kind: "rule",
       scope,
       name: displayName,
       path: path.resolve(filePath),
-      bytes: stats.bytes,
-      chars: stats.chars,
-      cjkChars: stats.cjkChars,
-      tokens: stats.tokens,
-      sha256: stats.sha256
+      trigger,
+      bytes: turn0Stats.bytes,
+      chars: turn0Stats.chars,
+      cjkChars: turn0Stats.cjkChars,
+      tokens: turn0Stats.tokens,
+      bodyBytes: fullStats.bytes,
+      bodyTokens: fullStats.tokens,
+      sha256: turn0Stats.sha256
     });
   };
 
-  // Global configDir rules
-  for (const f of listMarkdownFiles(path.join(configDir, "rules"))) {
-    addRuleFile(f, "global", configDir);
+  // Global standalone rules (~/.gemini/config/{AGENTS,GEMINI}.md and ~/.gemini/{AGENTS,GEMINI}.md)
+  if (!workspaceOnly) {
+    for (const rootFile of ["AGENTS.md", "GEMINI.md"]) {
+      addRuleFile(path.join(configDir, rootFile), "global", configDir, { isStandalone: true });
+    }
+    const configBase = path.basename(path.resolve(configDir)).toLowerCase();
+    const configParent = path.dirname(path.resolve(configDir));
+    if (configBase === "config" && path.basename(configParent).toLowerCase() === ".gemini") {
+      for (const rootFile of ["AGENTS.md", "GEMINI.md"]) {
+        addRuleFile(path.join(configParent, rootFile), "global", configParent, { isStandalone: true });
+      }
+    }
+
+    // Global configDir rules
+    for (const f of listMarkdownFiles(path.join(configDir, "rules"))) {
+      addRuleFile(f, "global", configDir);
+    }
   }
 
   // Active plugin rules (both global & workspace plugins)
@@ -1032,22 +1228,31 @@ function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings) {
     }
   }
 
-  // Workspace always-loaded root rules
-  for (const rootFile of ["AGENTS.md", "GEMINI.md", "CLAUDE.md"]) {
-    const candidate = path.join(workspaceDir, rootFile);
-    if (isFile(candidate)) {
-      addRuleFile(candidate, "workspace", workspaceDir);
+  // Workspace always-loaded & scoped rules (walking up to repo .git root when inside a repo)
+  const ancestorDirs = listWorkspaceAncestorDirs(workspaceDir);
+  for (const dir of ancestorDirs) {
+    for (const rootFile of ["AGENTS.md", "GEMINI.md", "CLAUDE.md"]) {
+      const candidate = path.join(dir, rootFile);
+      if (isFile(candidate)) {
+        addRuleFile(candidate, "workspace", workspaceDir, { isStandalone: true });
+      }
     }
-  }
-  for (const f of listMarkdownFiles(path.join(workspaceDir, ".gemini", "rules"))) {
-    addRuleFile(f, "workspace", workspaceDir);
-  }
-  for (const f of listMarkdownFiles(path.join(workspaceDir, ".agents", "rules"))) {
-    addRuleFile(f, "workspace", workspaceDir);
+    for (const agentsRootFile of ["AGENTS.md", "GEMINI.md"]) {
+      const candidate = path.join(dir, ".agents", agentsRootFile);
+      if (isFile(candidate)) {
+        addRuleFile(candidate, "workspace", workspaceDir, { isStandalone: true });
+      }
+    }
+    for (const f of listMarkdownFiles(path.join(dir, ".gemini", "rules"))) {
+      addRuleFile(f, "workspace", workspaceDir);
+    }
+    for (const f of listMarkdownFiles(path.join(dir, ".agents", "rules"))) {
+      addRuleFile(f, "workspace", workspaceDir);
+    }
   }
 
   // Scan and audit skills across global, plugin, workspace, and legacy paths
-  const skillAudit = scanAndAuditSkills(configDir, workspaceDir, activePlugins, findings, seen);
+  const skillAudit = scanAndAuditSkills(configDir, workspaceDir, activePlugins, findings, seen, { workspaceOnly });
   const items = [...ruleItems, ...skillAudit.skillItems];
 
   // Rank descending by estimated tokens (deterministic path tie-break)
@@ -1055,6 +1260,7 @@ function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings) {
 
   let ruleCount = 0;
   let ruleTokens = 0;
+  let alwaysOnRuleTokens = 0;
   let totalBytes = 0;
   let totalChars = 0;
 
@@ -1064,19 +1270,48 @@ function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings) {
     if (item.kind === "rule") {
       ruleCount += 1;
       ruleTokens += item.tokens;
-      if (item.tokens > SINGLE_RULE_WARN_TOKENS) {
-        const cjkNote = item.cjkChars > 0 ? ` (${item.cjkChars} CJK chars)` : "";
-        findings.push({
-          severity: "warn",
-          code: "oversized_rule_file",
-          category: "prefix",
-          target: `${item.scope}:${item.name}`,
-          message: `Always-loaded rule '${item.name}' is ~${item.tokens} est. tokens${cjkNote}, exceeding the ${SINGLE_RULE_WARN_TOKENS}-token single-file recommendation.`,
-          recommendation: `Trim '${item.name}' to crisp routing/constraint bullets and move lengthy examples or playbooks into an on-demand SKILL.md body (only YAML frontmatter loads at Turn 0).`
-        });
+      if (item.trigger === "always_on") {
+        alwaysOnRuleTokens += item.tokens;
+        if (item.bytes > SINGLE_RULE_TRUNCATE_BYTES) {
+          findings.push({
+            severity: "warn",
+            code: "rule_truncation_limit",
+            category: "prefix",
+            target: `${item.scope}:${item.name}`,
+            message: `Always-loaded rule '${item.name}' is ${item.bytes.toLocaleString("en-US")} bytes, exceeding Antigravity's ${SINGLE_RULE_TRUNCATE_BYTES.toLocaleString("en-US")}-byte (24 KB) per-rule truncation cap.`,
+            recommendation: `Split '${item.name}' below 24 KB or move detailed guidance into an on-demand SKILL.md / model_decision rule so the tail is not silently truncated.`
+          });
+        }
+        if (item.tokens > SINGLE_RULE_WARN_TOKENS) {
+          const cjkNote = item.cjkChars > 0 ? ` (${item.cjkChars} CJK chars)` : "";
+          findings.push({
+            severity: "warn",
+            code: "oversized_rule_file",
+            category: "prefix",
+            target: `${item.scope}:${item.name}`,
+            message: `Always-loaded rule '${item.name}' is ~${item.tokens} est. tokens${cjkNote}, exceeding the ${SINGLE_RULE_WARN_TOKENS}-token single-file recommendation.`,
+            recommendation: `Trim '${item.name}' to crisp routing/constraint bullets and move lengthy examples or playbooks into an on-demand SKILL.md body (only YAML frontmatter loads at Turn 0).`
+          });
+        }
       }
     }
   }
+
+  if (alwaysOnRuleTokens > RULES_AGGREGATE_BUDGET_TOKENS) {
+    findings.push({
+      severity: "warn",
+      code: "rules_aggregate_budget_exceeded",
+      category: "prefix",
+      target: "turn0-always-on-rules",
+      message: `Combined global & always_on rules consume ~${alwaysOnRuleTokens} est. tokens, exceeding Antigravity's ${RULES_AGGREGATE_BUDGET_TOKENS.toLocaleString("en-US")}-token aggregate rule budget (host demotes overflow rules to on-demand pointers).`,
+      recommendation: "Convert lower-priority rules to trigger: model_decision or glob, or move reference content into SKILL.md files."
+    });
+  }
+
+  const onDemandRuleCount = onDemandRules.filter((r) => r.kind === "rule_on_demand").length;
+  const onDemandRuleTokens = onDemandRules
+    .filter((r) => r.kind === "rule_on_demand")
+    .reduce((acc, r) => acc + r.bodyTokens, 0);
 
   const totalTokens = ruleTokens + skillAudit.skillFrontmatterTokens;
   if (totalTokens > TOTAL_PREFIX_WARN_TOKENS) {
@@ -1097,16 +1332,22 @@ function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings) {
   return {
     thresholds: {
       singleRuleWarnTokens: SINGLE_RULE_WARN_TOKENS,
+      singleRuleTruncateBytes: SINGLE_RULE_TRUNCATE_BYTES,
+      rulesAggregateBudgetTokens: RULES_AGGREGATE_BUDGET_TOKENS,
       totalPrefixWarnTokens: TOTAL_PREFIX_WARN_TOKENS,
       singleSkillFrontmatterWarnTokens: SINGLE_SKILL_FRONTMATTER_WARN_TOKENS,
       singleSkillBodyWarnTokens: SINGLE_SKILL_BODY_WARN_TOKENS,
       totalSkillsFrontmatterWarnTokens: TOTAL_SKILLS_FRONTMATTER_WARN_TOKENS
     },
     ruleCount,
+    onDemandRuleCount,
+    onDemandRuleTokens,
+    invalidRuleCount,
     skillCount: skillAudit.skillCount,
     progressiveSkillCount: skillAudit.progressiveSkillCount,
     legacySkillCount: skillAudit.legacySkillCount,
     ruleTokens,
+    alwaysOnRuleTokens,
     skillFrontmatterTokens: skillAudit.skillFrontmatterTokens,
     skillBodyTokens: skillAudit.skillBodyTokens,
     skillAuxFileCount: skillAudit.skillAuxFileCount,
@@ -1115,7 +1356,8 @@ function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings) {
     totalTokens,
     totalBytes,
     totalChars,
-    items
+    items,
+    onDemandRules
   };
 }
 
@@ -1581,7 +1823,7 @@ async function runWithConcurrency(items, limit, worker) {
   return results;
 }
 
-async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, timeoutMs }, findings) {
+async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, timeoutMs, workspaceOnly = false }, findings) {
   const configSources = [];
   const seenConfigs = new Set();
 
@@ -1593,9 +1835,14 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
     configSources.push({ configPath: path.resolve(configPath), scope, pluginRoot: path.resolve(pluginRoot) });
   };
 
-  addConfig(path.join(configDir, "mcp_config.json"), "global", configDir);
+  if (!workspaceOnly) {
+    addConfig(path.join(configDir, "mcp_config.json"), "global", configDir);
+  }
   for (const plugin of activePlugins) {
     addConfig(path.join(plugin.dir, "mcp_config.json"), plugin.scope, plugin.dir);
+  }
+  for (const dir of listWorkspaceAncestorDirs(workspaceDir)) {
+    addConfig(path.join(dir, ".agents", "mcp_config.json"), "workspace", dir);
   }
   addConfig(path.join(workspaceDir, ".gemini", "mcp_config.json"), "workspace", workspaceDir);
 
@@ -1842,6 +2089,33 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
       const bytes = Buffer.byteLength(rawJson1, "utf8");
       const tokens = estimateTokens(rawJson1);
 
+      // Partition exposed tools into Turn-0 eager vs on-demand lazy catalog per Antigravity mcp_config.json spec
+      const enabledSet = Array.isArray(entry.enabledTools)
+        ? new Set(entry.enabledTools.map((t) => String(t)))
+        : null;
+      const disabledSet = Array.isArray(entry.disabledTools)
+        ? new Set(entry.disabledTools.map((t) => String(t)))
+        : new Set();
+      const toolCfgMap = entry.tools && typeof entry.tools === "object" && !Array.isArray(entry.tools) ? entry.tools : {};
+      const eagerTools = [];
+      const lazyTools = [];
+      for (const tool of run1.tools) {
+        const tName = typeof tool?.name === "string" ? tool.name : "";
+        if (enabledSet && !enabledSet.has(tName)) continue;
+        if (disabledSet.has(tName)) continue;
+        const tCfg = toolCfgMap[tName];
+        if (tCfg && (tCfg.disabled === true || tCfg.enabled === false)) continue;
+        if (tCfg && tCfg.eager === true) {
+          eagerTools.push(tool);
+        } else {
+          lazyTools.push(tool);
+        }
+      }
+      const eagerToolCount = eagerTools.length;
+      const lazyToolCount = lazyTools.length;
+      const eagerTokens = eagerTools.length > 0 ? estimateTokens(JSON.stringify(eagerTools)) : 0;
+      const lazyCatalogTokens = lazyTools.length > 0 ? estimateTokens(JSON.stringify(lazyTools)) : 0;
+
       return {
         id,
         name,
@@ -1851,8 +2125,12 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
         command,
         status: deterministic ? "ok" : "non_deterministic",
         toolCount: run1.tools.length,
+        eagerToolCount,
+        lazyToolCount,
         bytes,
         tokens,
+        eagerTokens,
+        lazyCatalogTokens,
         rawSha256: rawSha1,
         rawSha256Run2: rawSha2,
         canonicalSha256: canonicalSha1,
@@ -1876,6 +2154,8 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
     let skippedDisabledCount = 0;
     let errorCount = 0;
     let totalSchemaTokens = 0;
+    let totalEagerSchemaTokens = 0;
+    let totalLazyCatalogTokens = 0;
     let totalToolCount = 0;
 
     for (const s of servers) {
@@ -1905,6 +2185,8 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
 
       probedCount += 1;
       totalSchemaTokens += s.tokens;
+      totalEagerSchemaTokens += s.eagerTokens || 0;
+      totalLazyCatalogTokens += s.lazyCatalogTokens || 0;
       totalToolCount += s.toolCount;
 
       if (s.deterministic === false) {
@@ -1938,14 +2220,14 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
         }
       }
 
-      if (s.tokens > MCP_SCHEMA_WARN_TOKENS) {
+      if ((s.eagerTokens || 0) > MCP_SCHEMA_WARN_TOKENS) {
         findings.push({
           severity: "warn",
           code: "bloated_mcp_schema",
           category: "mcp",
           target: s.id,
-          message: `MCP server '${s.id}' exposes ${s.toolCount} tools consuming ~${s.tokens} est. Turn-0 tokens (>${MCP_SCHEMA_WARN_TOKENS} threshold).`,
-          recommendation: "Shorten verbose parameter descriptions, consolidate overlapping tools, or disable this MCP server when not actively needed."
+          message: `MCP server '${s.id}' loads ${s.eagerToolCount}/${s.toolCount} eager tool(s) consuming ~${s.eagerTokens} est. Turn-0 tokens (>${MCP_SCHEMA_WARN_TOKENS} threshold).`,
+          recommendation: "Remove eager: true from infrequent tools (Antigravity lazy-loads MCP tools by default), shorten verbose parameter descriptions, or disable unused tools."
         });
       }
     }
@@ -1963,6 +2245,8 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
       skippedDisabledCount,
       errorCount,
       totalSchemaTokens,
+      totalEagerSchemaTokens,
+      totalLazyCatalogTokens,
       totalToolCount,
       servers
     };
@@ -2937,7 +3221,7 @@ function parseHooksConfig(data) {
   return extracted;
 }
 
-function auditHooksAndPlugins(configDir, workspaceDir, activePlugins, disabledPlugins, findings) {
+function auditHooksAndPlugins(configDir, workspaceDir, activePlugins, disabledPlugins, findings, { workspaceOnly = false } = {}) {
   // 1. Plugin conflict & duplicate install detection
   const conflicts = [];
   const activeByName = new Map();
@@ -2999,9 +3283,14 @@ function auditHooksAndPlugins(configDir, workspaceDir, activePlugins, disabledPl
     hookConfigs.push({ configPath: path.resolve(configPath), scope, baseDir: path.resolve(baseDir) });
   };
 
-  addHookConfig(path.join(configDir, "hooks.json"), "global", configDir);
+  if (!workspaceOnly) {
+    addHookConfig(path.join(configDir, "hooks.json"), "global", configDir);
+  }
   for (const plugin of activePlugins) {
     addHookConfig(path.join(plugin.dir, "hooks.json"), plugin.scope, plugin.dir);
+  }
+  for (const dir of listWorkspaceAncestorDirs(workspaceDir)) {
+    addHookConfig(path.join(dir, ".agents", "hooks.json"), "workspace", dir);
   }
   addHookConfig(path.join(workspaceDir, ".gemini", "hooks.json"), "workspace", workspaceDir);
 
@@ -3139,6 +3428,207 @@ function auditHooksAndPlugins(configDir, workspaceDir, activePlugins, disabledPl
   };
 }
 
+function parseAgentFrontmatterMeta(markdown) {
+  const raw = String(markdown || "");
+  const normalized = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  const match = normalized.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/);
+  if (!match) {
+    return { hasFrontmatter: false, name: "", description: "" };
+  }
+  const lines = match[1].replace(/\r\n/g, "\n").split("\n");
+  let name = "";
+  let description = "";
+  const parseScalar = (rawVal) => {
+    const trimmed = String(rawVal || "").trim();
+    if (!trimmed) return "";
+    if (trimmed[0] === '"' || trimmed[0] === "'") {
+      const q = trimmed[0];
+      const res = scanQuotedScalar(trimmed, 1, q);
+      if (res.closed) {
+        const inner = trimmed.slice(1, res.endIdx - 1);
+        return q === "'" ? inner.replace(/''/g, "'").trim() : inner.trim();
+      }
+      return trimmed.slice(1).trim();
+    }
+    return stripPlainInlineComment(trimmed).trim();
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^[ \t]/.test(line)) continue;
+    const nameMatch = line.match(/^name[ \t]*:[ \t]*(.*)$/);
+    if (nameMatch) {
+      name = parseScalar(nameMatch[1]);
+      continue;
+    }
+    const descMatch = line.match(/^description[ \t]*:[ \t]*(.*)$/);
+    if (descMatch) {
+      const rest = descMatch[1].trim();
+      if (BLOCK_SCALAR_HEADER_RE.test(rest)) {
+        const block = [];
+        for (let j = i + 1; j < lines.length; j++) {
+          if (/^[ \t]+/.test(lines[j])) {
+            block.push(lines[j].trim());
+            i = j;
+          } else if (lines[j].trim() === "") {
+            i = j;
+          } else {
+            break;
+          }
+        }
+        description = block.join(" ").trim();
+      } else {
+        description = parseScalar(rest);
+      }
+    }
+  }
+  return { hasFrontmatter: true, name, description };
+}
+
+function auditCustomAgents(configDir, workspaceDir, activePlugins, findings, { workspaceOnly = false } = {}) {
+  const seen = new Set();
+  const items = [];
+  let activeCount = 0;
+  let deprecatedCount = 0;
+
+  const addAgentFile = (filePath, scope, target, pluginName = null) => {
+    if (!isFile(filePath)) return;
+    const key = canonicalPathKey(filePath);
+    if (seen.has(key)) return;
+    seen.add(key);
+
+    let text;
+    try {
+      text = fs.readFileSync(filePath, "utf8");
+    } catch {
+      return;
+    }
+    const meta = parseAgentFrontmatterMeta(text);
+    const agentName = meta.name || path.basename(filePath, path.extname(filePath));
+    const description = meta.description || "";
+    const deprecated = description.trim().startsWith("DEPRECATED");
+
+    items.push({
+      name: agentName,
+      description,
+      deprecated,
+      scope,
+      target,
+      path: path.resolve(filePath),
+      ...(pluginName ? { plugin: pluginName } : {})
+    });
+
+    if (deprecated) {
+      deprecatedCount += 1;
+      findings.push({
+        severity: "info",
+        category: "agents",
+        code: "deprecated_custom_agent_placeholder",
+        target,
+        message: `Custom agent '${agentName}' is a DEPRECATED compatibility placeholder retained for self-update safety (still visible in host discovery; Antigravity 1.5.17+ charges ~4x quota for custom/plugin agents, #1890).`,
+        recommendation: `Keep '${agentName}' uninvoked (use default Agent or built-in 'research' / 'self' at 1x quota) and remove it once the plugin's deprecation window completes.`
+      });
+    } else {
+      activeCount += 1;
+      findings.push({
+        severity: "warn",
+        category: "agents",
+        code: "custom_agent_quota_multiplier",
+        target,
+        message: `Active custom/plugin agent '${agentName}' detected. Since Antigravity 1.5.17+ (#1890), custom and plugin agents (and their subagents) incur ~4x quota consumption compared to default or built-in agents.`,
+        recommendation: `Move instructions to AGENTS.md / GEMINI.md or SKILL.md and switch to the default Agent or built-in 'self' / 'research' (1x standard quota) instead of '${agentName}'.`
+      });
+    }
+  };
+
+  // 1. Workspace custom agents & workspace plugins (walk up to repo .git root)
+  const resolvedWorkspace = path.resolve(workspaceDir);
+  const ancestorDirs = listWorkspaceAncestorDirs(workspaceDir);
+  const formatWorkspaceRel = (filePath, dir) =>
+    normalizePathKey(dir) === normalizePathKey(resolvedWorkspace)
+      ? toPosixDisplay(filePath, resolvedWorkspace)
+      : path.relative(resolvedWorkspace, filePath).replace(/\\/g, "/");
+
+  for (const dir of ancestorDirs) {
+    for (const f of listMarkdownFiles(path.join(dir, ".agents", "agents"), 2)) {
+      addAgentFile(f, "workspace", `workspace:${formatWorkspaceRel(f, dir)}`);
+    }
+    for (const f of listMarkdownFiles(path.join(dir, ".gemini", "agents"), 2)) {
+      addAgentFile(f, "workspace", `workspace:${formatWorkspaceRel(f, dir)}`);
+    }
+    for (const f of listMarkdownFiles(path.join(dir, ".agent", "agents"), 2)) {
+      addAgentFile(f, "workspace-legacy", `workspace-legacy:${formatWorkspaceRel(f, dir)}`);
+    }
+    const wsPluginsRoot = path.join(dir, ".agents", "plugins");
+    if (isDir(wsPluginsRoot)) {
+      let entries = [];
+      try {
+        entries = fs.readdirSync(wsPluginsRoot, { withFileTypes: true });
+      } catch {}
+      entries.sort((a, b) => compareAscii(a.name, b.name));
+      for (const ent of entries) {
+        if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+        const pDir = path.join(wsPluginsRoot, ent.name);
+        let pluginName = ent.name;
+        for (const mfPath of [
+          path.join(pDir, ".antigravity-plugin", "plugin.json"),
+          path.join(pDir, ".gemini-plugin", "plugin.json"),
+          path.join(pDir, "plugin.json")
+        ]) {
+          if (isFile(mfPath)) {
+            const mf = safeReadJson(mfPath);
+            if (mf.ok && typeof mf.data?.name === "string" && mf.data.name.trim()) {
+              pluginName = mf.data.name.trim();
+            }
+            break;
+          }
+        }
+        for (const f of listMarkdownFiles(path.join(pDir, "agents"), 2)) {
+          const rel = toPosixDisplay(f, pDir);
+          addAgentFile(f, `workspace-plugin:${pluginName}`, `workspace-plugin:${pluginName}/${rel}`, pluginName);
+        }
+      }
+    }
+  }
+
+  // 2. Active plugins (global & workspace plugins already scoped by discoverPlugins)
+  for (const plugin of activePlugins) {
+    const isWorkspacePlugin = plugin.scope.startsWith("workspace-plugin:");
+    if (workspaceOnly && !isWorkspacePlugin) continue;
+    const prefix = isWorkspacePlugin ? "workspace-plugin" : "plugin";
+    for (const f of listMarkdownFiles(path.join(plugin.dir, "agents"), 2)) {
+      const rel = toPosixDisplay(f, plugin.dir);
+      addAgentFile(f, plugin.scope, `${prefix}:${plugin.name}/${rel}`, plugin.name);
+    }
+  }
+
+  // 3. Global standalone custom agents (~/.gemini/config/agents/*.md & ~/.agents/agents/*.md)
+  if (!workspaceOnly) {
+    for (const f of listMarkdownFiles(path.join(configDir, "agents"), 2)) {
+      const rel = toPosixDisplay(f, configDir);
+      addAgentFile(f, "global", `global:${rel}`);
+    }
+    const resolvedCfg = path.resolve(configDir);
+    const cfgBase = path.basename(resolvedCfg).toLowerCase();
+    const cfgParent = path.dirname(resolvedCfg);
+    if (cfgBase === "config" && path.basename(cfgParent).toLowerCase() === ".gemini") {
+      const homeRoot = path.dirname(cfgParent);
+      for (const f of listMarkdownFiles(path.join(homeRoot, ".agents", "agents"), 2)) {
+        const rel = toPosixDisplay(f, homeRoot);
+        addAgentFile(f, "global", `global:${rel}`);
+      }
+    }
+  }
+
+  items.sort((a, b) => compareAscii(a.target, b.target) || compareAscii(a.path, b.path));
+
+  return {
+    agentCount: items.length,
+    activeCount,
+    deprecatedCount,
+    items
+  };
+}
+
 /* ============================================================================
  * Check 4: Deterministic Health Score & Markdown Report
  * ========================================================================== */
@@ -3212,14 +3702,66 @@ function formatBytesCompact(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function classifyFindingScopeGroup(finding, workspaceDir, { workspaceOnly = false } = {}) {
+  if (finding?.scopeGroup === "workspace" || finding?.scopeGroup === "global") {
+    return finding.scopeGroup;
+  }
+  const target = String(finding?.target || "");
+  if (
+    target.startsWith("workspace:") ||
+    target.startsWith("workspace/") ||
+    target.startsWith("workspace-plugin:") ||
+    target.startsWith("workspace-legacy:")
+  ) {
+    return "workspace";
+  }
+  if (
+    target.startsWith("global:") ||
+    target.startsWith("global/") ||
+    target.startsWith("global-legacy:") ||
+    target.startsWith("plugin:") ||
+    target === "safety-monitor"
+  ) {
+    return "global";
+  }
+  if (workspaceDir && target && path.isAbsolute(target)) {
+    const wsKey = normalizePathKey(workspaceDir);
+    const tKey = normalizePathKey(target);
+    if (tKey === wsKey || tKey.startsWith(wsKey + path.sep)) {
+      return "workspace";
+    }
+  }
+  return workspaceOnly ? "workspace" : "global";
+}
+
+function annotateFindingsScope(sortedFindings, workspaceDir, { workspaceOnly = false } = {}) {
+  let workspaceCount = 0;
+  let globalCount = 0;
+  const tagged = sortedFindings.map((f) => {
+    const scopeGroup = classifyFindingScopeGroup(f, workspaceDir, { workspaceOnly });
+    if (scopeGroup === "workspace") workspaceCount += 1;
+    else globalCount += 1;
+    return { ...f, scopeGroup };
+  });
+  return {
+    findings: tagged,
+    findingsByScope: {
+      workspace: workspaceCount,
+      global: globalCount
+    }
+  };
+}
+
 export function auditSkillsOnly(options = {}) {
   const workspace = path.resolve(options.workspace || process.cwd());
   const configDir = path.resolve(options.configDir || path.join(getHomeDir(), ".gemini", "config"));
+  const workspaceOnly = Boolean(options.workspaceOnly);
   const findings = [];
-  const { activePlugins } = discoverPlugins(configDir, workspace);
-  const skillAudit = scanAndAuditSkills(configDir, workspace, activePlugins, findings);
+  const { activePlugins } = discoverPlugins(configDir, workspace, { workspaceOnly });
+  const skillAudit = scanAndAuditSkills(configDir, workspace, activePlugins, findings, new Set(), { workspaceOnly });
 
-  const sortedFindings = sortFindings(findings);
+  const sortedRaw = sortFindings(findings);
+  const { findings: sortedFindings, findingsByScope } = annotateFindingsScope(sortedRaw, workspace, { workspaceOnly });
   const { score, grade, scoreBreakdown } = computeHealthScore(sortedFindings);
 
   return stableSortObject({
@@ -3228,11 +3770,13 @@ export function auditSkillsOnly(options = {}) {
     options: {
       workspace,
       configDir,
-      skillsOnly: true
+      skillsOnly: true,
+      ...(workspaceOnly ? { workspaceOnly: true } : {})
     },
     score,
     grade,
     scoreBreakdown,
+    findingsByScope,
     thresholds: {
       singleSkillFrontmatterWarnTokens: SINGLE_SKILL_FRONTMATTER_WARN_TOKENS,
       singleSkillBodyWarnTokens: SINGLE_SKILL_BODY_WARN_TOKENS,
@@ -3260,11 +3804,14 @@ export function formatSkillsAuditMarkdown(report) {
   const sb = report.scoreBreakdown;
   const s = report.summary;
   const t = report.thresholds;
+  const scopeNote = report.findingsByScope
+    ? ` (workspace: ${report.findingsByScope.workspace}, global: ${report.findingsByScope.global})`
+    : "";
   const lines = [
     "# Skills Turn-0 Tax & Progressive Disclosure Report",
     "",
     `- **Skills Health Score**: **${report.score}/100 (Grade ${report.grade})**`,
-    `- **Findings**: ${sb.criticalCount} critical, ${sb.warnCount} warn, ${sb.infoCount} info`,
+    `- **Findings**: ${sb.criticalCount} critical, ${sb.warnCount} warn, ${sb.infoCount} info${scopeNote}`,
     `- **Turn-0 Resident Frontmatter**: **~${s.totalFrontmatterTokens.toLocaleString("en-US")} tokens** across **${s.skillCount} skill(s)** (budget <= ${t.totalSkillsFrontmatterWarnTokens.toLocaleString("en-US")} tok; single skill <= ${t.singleSkillFrontmatterWarnTokens} tok)`,
     `- **On-Demand Payload (0 Turn-0 tax)**: body ~${s.totalBodyTokens.toLocaleString("en-US")} tok · progressive aux **${s.totalAuxFileCount} file(s)** (${formatBytesCompact(s.totalAuxBytes)}, ~${s.totalAuxTokens.toLocaleString("en-US")} tok, excluded from Turn 0)`,
     `- **Progressive Disclosure Adoption**: ${s.progressiveSkillCount}/${s.skillCount} skill(s) using \`references/\`, \`examples/\`, \`scripts/\`, or \`resources/\``,
@@ -3323,27 +3870,95 @@ export function formatSkillsAuditMarkdown(report) {
   return lines.join("\n");
 }
 
+export function auditSafetyMonitorOnly(options = {}) {
+  return auditSafetyMonitor({
+    ...(Array.isArray(options.safetyLogPaths) && options.safetyLogPaths.length > 0
+      ? { logPaths: options.safetyLogPaths }
+      : {}),
+    ...(options.windowHours !== undefined ? { windowHours: options.windowHours } : {}),
+    ...(options.persistState !== undefined ? { persistState: options.persistState } : {}),
+    ...(options.statePath ? { statePath: options.statePath } : {}),
+    ...(options.disableDefaultDiscovery !== undefined
+      ? { disableDefaultDiscovery: options.disableDefaultDiscovery }
+      : {}),
+    ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {})
+  });
+}
+
+export { formatSafetyAuditMarkdown };
+
+export function auditCustomAgentsOnly(options = {}) {
+  const workspace = path.resolve(options.workspace || process.cwd());
+  const configDir = path.resolve(options.configDir || path.join(getHomeDir(), ".gemini", "config"));
+  const workspaceOnly = Boolean(options.workspaceOnly);
+  const findings = [];
+  const { activePlugins } = discoverPlugins(configDir, workspace, { workspaceOnly });
+  const customAgents = auditCustomAgents(configDir, workspace, activePlugins, findings, { workspaceOnly });
+  const sortedRaw = sortFindings(findings);
+  const { findings: sortedFindings, findingsByScope } = annotateFindingsScope(sortedRaw, workspace, { workspaceOnly });
+  return stableSortObject({
+    workspace,
+    configDir,
+    workspaceOnly,
+    customAgents,
+    findingsByScope,
+    findings: sortedFindings
+  });
+}
+
 export async function auditEnvironmentCache(options = {}) {
   const workspace = path.resolve(options.workspace || process.cwd());
   const configDir = path.resolve(options.configDir || path.join(getHomeDir(), ".gemini", "config"));
   const live = options.live !== undefined ? Boolean(options.live) : true;
+  const workspaceOnly = Boolean(options.workspaceOnly);
   const rawTimeout = options.timeoutMs ?? options.timeout ?? DEFAULT_TIMEOUT_MS;
   const timeoutMs = Number.isFinite(Number(rawTimeout)) && Number(rawTimeout) > 0 ? Math.round(Number(rawTimeout)) : DEFAULT_TIMEOUT_MS;
+  const includeSafety = Boolean(options.includeSafety);
 
   const findings = [];
-  const { activePlugins, disabledPlugins } = discoverPlugins(configDir, workspace);
+  const { activePlugins, disabledPlugins } = discoverPlugins(configDir, workspace, { workspaceOnly });
 
-  const prefix = auditTurn0Prefix(configDir, workspace, activePlugins, findings);
-  const mcp = await auditMcpServers(configDir, workspace, activePlugins, { live, timeoutMs }, findings);
-  const hooks = auditHooksAndPlugins(configDir, workspace, activePlugins, disabledPlugins, findings);
+  const prefix = auditTurn0Prefix(configDir, workspace, activePlugins, findings, { workspaceOnly });
+  const mcp = await auditMcpServers(configDir, workspace, activePlugins, { live, timeoutMs, workspaceOnly }, findings);
+  const hooks = auditHooksAndPlugins(configDir, workspace, activePlugins, disabledPlugins, findings, { workspaceOnly });
+  const customAgents = auditCustomAgents(configDir, workspace, activePlugins, findings, { workspaceOnly });
+  let safety = null;
+  if (includeSafety) {
+    safety = auditSafetyMonitorOnly(options);
+    if (safety.status === "429_avalanche") {
+      findings.push({
+        severity: "critical",
+        category: "safety",
+        code: "safety_429_avalanche",
+        target: "safety-monitor",
+        message: safety.summaryEn,
+        recommendation:
+          "Pause concurrent CLI/multi-window bursts, generate a Handoff Brief to start a fresh window, and wait for the 5h sir_flash_lite quota window reset."
+      });
+    } else if (safety.status === "heavy_burst_or_sticky" || safety.status === "approaching_quota") {
+      findings.push({
+        severity: safety.severity === "critical" ? "critical" : "warn",
+        category: "safety",
+        code: safety.status === "approaching_quota" ? "safety_approaching_quota" : "safety_heavy_burst_or_sticky",
+        target: "safety-monitor",
+        message: safety.summaryEn,
+        recommendation:
+          safety.actions?.[0]?.labelEn ||
+          "Start a fresh conversation window via Handoff Brief and keep outside-workspace reads on native read_file."
+      });
+    }
+  }
 
-  const sortedFindings = sortFindings(findings);
+  const sortedRaw = sortFindings(findings);
+  const { findings: sortedFindings, findingsByScope } = annotateFindingsScope(sortedRaw, workspace, { workspaceOnly });
   const { score, grade, scoreBreakdown } = computeHealthScore(sortedFindings);
 
   const totals = {
     rulesAndSkillsTokens: prefix.totalTokens,
     mcpSchemaTokens: mcp.totalSchemaTokens,
-    estimatedTurn0Tokens: prefix.totalTokens + mcp.totalSchemaTokens
+    eagerMcpSchemaTokens: mcp.totalEagerSchemaTokens,
+    lazyMcpCatalogTokens: mcp.totalLazyCatalogTokens,
+    estimatedTurn0Tokens: prefix.totalTokens + mcp.totalEagerSchemaTokens
   };
 
   return stableSortObject({
@@ -3352,28 +3967,44 @@ export async function auditEnvironmentCache(options = {}) {
       workspace,
       configDir,
       live,
-      timeoutMs
+      timeoutMs,
+      ...(workspaceOnly ? { workspaceOnly: true } : {}),
+      ...(includeSafety ? { includeSafety: true } : {})
     },
     score,
     grade,
     scoreBreakdown,
+    findingsByScope,
     totals,
     prefix,
     mcp,
     hooks,
+    customAgents,
+    ...(includeSafety ? { safety } : {}),
     findings: sortedFindings
   });
 }
 
 export function formatCacheAuditMarkdown(report) {
   const sb = report.scoreBreakdown;
+  const eagerMcpTok = Number.isFinite(report.totals.eagerMcpSchemaTokens)
+    ? report.totals.eagerMcpSchemaTokens
+    : report.totals.mcpSchemaTokens;
+  const lazyMcpTok = Number.isFinite(report.totals.lazyMcpCatalogTokens)
+    ? report.totals.lazyMcpCatalogTokens
+    : 0;
+  const lazyNote = lazyMcpTok > 0 ? `; lazy MCP catalog: ${lazyMcpTok.toLocaleString("en-US")} tok` : "";
+  const scopeCountNote = report.findingsByScope
+    ? ` (workspace: ${report.findingsByScope.workspace}, global: ${report.findingsByScope.global})`
+    : "";
+  const workspaceOnlyNote = report.options?.workspaceOnly ? " · scopeFilter=workspace-only" : "";
   const lines = [
     "# Prompt Cache Environment Audit",
     "",
     `- **Health Score**: **${report.score}/100 (Grade ${report.grade})**`,
-    `- **Findings**: ${sb.criticalCount} critical, ${sb.warnCount} warn, ${sb.infoCount} info`,
-    `- **Estimated Turn-0 Prefix**: **~${report.totals.estimatedTurn0Tokens.toLocaleString("en-US")} tokens** (rules & skills frontmatter: ${report.totals.rulesAndSkillsTokens.toLocaleString("en-US")} tok + MCP schemas: ${report.totals.mcpSchemaTokens.toLocaleString("en-US")} tok)`,
-    `- **Scope**: workspace=\`${toPosixDisplay(report.options.workspace)}\` · configDir=\`${toPosixDisplay(report.options.configDir)}\` · liveMCP=${report.options.live ? "on" : "off"}`,
+    `- **Findings**: ${sb.criticalCount} critical, ${sb.warnCount} warn, ${sb.infoCount} info${scopeCountNote}`,
+    `- **Estimated Turn-0 Prefix**: **~${report.totals.estimatedTurn0Tokens.toLocaleString("en-US")} tokens** (rules & skills frontmatter: ${report.totals.rulesAndSkillsTokens.toLocaleString("en-US")} tok + eager MCP schemas: ${eagerMcpTok.toLocaleString("en-US")} tok${lazyNote})`,
+    `- **Scope**: workspace=\`${toPosixDisplay(report.options.workspace)}\` · configDir=\`${toPosixDisplay(report.options.configDir)}\` · liveMCP=${report.options.live ? "on" : "off"}${workspaceOnlyNote}`,
     ""
   ];
 
@@ -3451,6 +4082,23 @@ export function formatCacheAuditMarkdown(report) {
     lines.push("");
   }
 
+  if (report.customAgents) {
+    const ca = report.customAgents;
+    lines.push(
+      `- **Custom Agents (Issue #1890 · ~4x quota risk)**: ${ca.activeCount} active, ${ca.deprecatedCount} deprecated placeholder(s)`
+    );
+    if (Array.isArray(ca.items) && ca.items.length > 0) {
+      lines.push("");
+      lines.push("| Scope | Agent | Status | Target |");
+      lines.push("| :--- | :--- | :--- | :--- |");
+      for (const a of ca.items) {
+        const statusDisp = a.deprecated ? "DEPRECATED placeholder (info)" : "active (~4x quota warn)";
+        lines.push(`| \`${mdCell(a.scope)}\` | \`${mdCell(a.name)}\` | ${statusDisp} | \`${mdCell(a.target)}\` |`);
+      }
+    }
+    lines.push("");
+  }
+
   // Section 4: Findings & Actionable Fixes
   lines.push("## 4. Findings & Actionable Fixes", "");
   if (report.findings.length === 0) {
@@ -3463,6 +4111,11 @@ export function formatCacheAuditMarkdown(report) {
     }
   }
 
+  if (report.safety) {
+    lines.push("", "## 5. Background Safety Monitor Audit (Issue #1886)", "");
+    lines.push(formatSafetyAuditMarkdown(report.safety));
+  }
+
   return lines.join("\n");
 }
 
@@ -3472,8 +4125,14 @@ export function parseCliArgs(argv) {
     workspace: process.cwd(),
     configDir: path.join(getHomeDir(), ".gemini", "config"),
     live: true,
+    workspaceOnly: false,
     timeoutMs: DEFAULT_TIMEOUT_MS,
     skillsOnly: false,
+    safetyAudit: false,
+    includeSafety: false,
+    safetyLogPaths: [],
+    windowHours: undefined,
+    persistState: true,
     json: false,
     help: false
   };
@@ -3484,8 +4143,27 @@ export function parseCliArgs(argv) {
       opts.help = true;
     } else if (a === "--json") {
       opts.json = true;
+    } else if (a === "--workspace-only") {
+      opts.workspaceOnly = true;
     } else if (a === "--skills-only") {
       opts.skillsOnly = true;
+    } else if (a === "--safety-audit") {
+      opts.safetyAudit = true;
+    } else if (a === "--with-safety") {
+      opts.includeSafety = true;
+    } else if (a === "--no-state") {
+      opts.persistState = false;
+    } else if (a === "--safety-log-path" || a.startsWith("--safety-log-path=")) {
+      const next = a.includes("=") ? a.slice("--safety-log-path=".length) : args[++i];
+      if (!next || (!a.includes("=") && next.startsWith("-"))) throw new Error("Missing path after --safety-log-path");
+      opts.safetyLogPaths.push(path.resolve(next));
+    } else if (a === "--window-hours" || a.startsWith("--window-hours=")) {
+      const next = a.includes("=") ? a.slice("--window-hours=".length) : args[++i];
+      const parsed = Number(next);
+      if (!next || !Number.isFinite(parsed) || parsed < 1 || parsed > 24) {
+        throw new Error(`Invalid --window-hours value '${next}'. Expected integer 1..24.`);
+      }
+      opts.windowHours = Math.round(parsed);
     } else if (a === "--live") {
       opts.live = true;
     } else if (a === "--no-live") {
@@ -3520,14 +4198,20 @@ Usage:
   node scripts/cache-audit.mjs [options]
 
 Options:
-  --workspace <dir>    Workspace root to audit (default: current working directory)
-  --config-dir <dir>   Antigravity config root (default: ~/.gemini/config)
-  --skills-only        Offline fast view: audit Skills Turn-0 tax & progressive disclosure only
-  --live               Probe configured stdio MCP servers live twice (default)
-  --no-live            Skip live MCP server probing
-  --timeout <ms>       Per-server MCP probe timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
-  --json               Output machine-readable JSON report
-  -h, --help           Show this help
+  --workspace <dir>         Workspace root to audit (default: current working directory)
+  --config-dir <dir>        Antigravity config root (default: ~/.gemini/config)
+  --workspace-only          Audit workspace-scoped rules, skills, plugins, MCP & hooks only (skip global config)
+  --skills-only             Offline fast view: audit Skills Turn-0 tax & progressive disclosure only
+  --safety-audit            Offline Safety Monitor quota-burn audit (Issue #1886 Desktop & CLI logs)
+  --with-safety             Include Safety Monitor audit section in the full cache audit report
+  --safety-log-path <path>  Override Safety Monitor log file/directory (repeatable)
+  --window-hours <1..24>    Rolling Safety Monitor window in hours (default: 5)
+  --no-state                Stateless Safety Monitor scan (do not read/write persisted rolling state)
+  --live                    Probe configured stdio MCP servers live twice (default)
+  --no-live                 Skip live MCP server probing
+  --timeout <ms>            Per-server MCP probe timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
+  --json                    Output machine-readable JSON report
+  -h, --help                Show this help
 `);
 }
 
@@ -3535,6 +4219,15 @@ async function main() {
   const opts = parseCliArgs(process.argv);
   if (opts.help) {
     printHelp();
+    return;
+  }
+  if (opts.safetyAudit) {
+    const report = auditSafetyMonitorOnly(opts);
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+    } else {
+      process.stdout.write(formatSafetyAuditMarkdown(report) + "\n");
+    }
     return;
   }
   if (opts.skillsOnly) {

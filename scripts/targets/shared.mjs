@@ -23,14 +23,47 @@ export function writeFileAtomicSync(file, data) {
     fs.renameSync(tmp, file);
   } finally { fs.rmSync(tmp, { force: true }); }
 }
-export function syncSharedRuntime(srcRoot, homeDir, manifest) {
+export function syncSharedRuntime(srcRoot, homeDir, manifest, { preserveFiles = [] } = {}) {
   const dir = path.join(homeDir, ".agy-dart", "runtime");
   const marker = path.join(dir, ".installed-files.json");
   if (fs.existsSync(dir) && read(marker) === null && fs.readdirSync(dir).length) throw Error("Unmanaged runtime: " + dir);
+  const normRel = (rel) => {
+    const clean = String(rel || "").replace(/\\/g, "/");
+    return process.platform === "win32" ? clean.toLowerCase() : clean;
+  };
   const prior = JSON.parse(read(marker) ?? "[]");
   const files = manifest.map(rel => [rel, fs.readFileSync(path.join(srcRoot, rel))]);
+  // Record union before modifying files so an interrupted sync remains cleanable.
   writeFileAtomicSync(marker, JSON.stringify([...new Set([...prior, ...manifest])]));
   for (const [rel, bytes] of files) writeFileAtomicSync(path.join(dir, rel), bytes);
+
+  const manifestKeys = new Set(manifest.map(normRel));
+  const preserveKeys = new Set(preserveFiles.map(normRel));
+  const preservedPrior = [];
+  const obsolete = [];
+  for (const rel of prior) {
+    if (typeof rel !== "string" || !rel) continue;
+    const key = normRel(rel);
+    if (manifestKeys.has(key)) continue;
+    const abs = path.resolve(dir, rel);
+    if (!abs.startsWith(dir + path.sep)) continue;
+    if (preserveKeys.has(key) && fs.existsSync(abs)) {
+      preservedPrior.push(rel);
+    } else {
+      obsolete.push(rel);
+    }
+  }
+  const parents = new Set();
+  for (const rel of obsolete) {
+    const abs = path.resolve(dir, rel);
+    guardPath(abs);
+    fs.rmSync(abs, { force: true });
+    for (let p = path.dirname(abs); p !== dir; p = path.dirname(p)) parents.add(p);
+  }
+  for (const p of [...parents].sort((a, b) => b.length - a.length)) {
+    if (fs.existsSync(p) && !fs.readdirSync(p).length) fs.rmdirSync(p);
+  }
+  writeFileAtomicSync(marker, JSON.stringify([...new Set([...manifest, ...preservedPrior])]));
   return dir;
 }
 export function serverCommands(runtime, executable = process.execPath) {
@@ -94,13 +127,25 @@ export function manageFiles(home, host, specs, action) {
   const recordByKey = new Map();
   for (const [k, v] of Object.entries(records)) recordByKey.set(normPathKey(k), v);
   const specKeys = new Set(specs.map(s => normPathKey(s.file)));
-  const files = {};
+  const preservedOtherConfigs = {};
+  for (const [oldFile, rawOldRec] of Object.entries(records)) {
+    if (specKeys.has(normPathKey(oldFile))) continue;
+    if (findManagedSkillRoot(oldFile, home)) continue;
+    preservedOtherConfigs[oldFile] = rawOldRec;
+  }
+  const hasOtherProfiles = Object.keys(preservedOtherConfigs).length > 0;
+  const files = { ...preservedOtherConfigs };
   const pending = {};
   const changes = [];
   for (const spec of specs) {
     const file = spec.file;
-    const current = read(file);
+    const isSharedSkill = Boolean(findManagedSkillRoot(file, home));
     let previous = records[file] ?? recordByKey.get(normPathKey(file));
+    if (action === "uninstall" && isSharedSkill && hasOtherProfiles) {
+      if (previous) files[file] = previous;
+      continue;
+    }
+    const current = read(file);
     const currentHash = digest(current);
     if (previous?.transition?.from === currentHash) previous = previous.transition.record;
     if (action === "uninstall" && !previous) continue;
@@ -133,6 +178,10 @@ export function manageFiles(home, host, specs, action) {
     if (specKeys.has(normPathKey(oldFile))) continue;
     const skillRoot = findManagedSkillRoot(oldFile, home);
     if (!skillRoot) continue;
+    if (action === "uninstall" && hasOtherProfiles) {
+      files[oldFile] = rawOldRec;
+      continue;
+    }
     const current = read(oldFile);
     if (current === null) continue;
     let oldRec = rawOldRec;
@@ -174,7 +223,11 @@ export function manageFiles(home, host, specs, action) {
     if (Object.keys(pending).length) writeFileAtomicSync(stateFile, JSON.stringify({ version: 2, files }));
   } else {
     for (const change of changes) apply(change);
-    if (read(stateFile) !== null) fs.unlinkSync(stateFile);
+    if (hasOtherProfiles) {
+      writeFileAtomicSync(stateFile, JSON.stringify({ version: 2, files }));
+    } else if (read(stateFile) !== null) {
+      fs.unlinkSync(stateFile);
+    }
   }
 }
 function skillFileSpec(home, dir, src, relPosix) {
@@ -227,7 +280,7 @@ export function skillSpecs(home, dir, src) {
 }
 export function cleanupRuntime(home) {
   const base = path.join(home,".agy-dart");
-  if (["claude","codex"].some(host => read(path.join(base,host+"-install.json")) !== null)) return;
+  if (["claude","codex","dsh"].some(host => read(path.join(base,host+"-install.json")) !== null)) return;
   const dir = path.join(base,"runtime"), marker = path.join(dir,".installed-files.json");
   const list = read(marker);
   if (!list) return;

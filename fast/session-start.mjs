@@ -5,6 +5,19 @@ import fsSync, { promises as fs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+const NOOP_ANTIGRAVITY_IGNORE = Object.freeze({
+  hasRules: false,
+  ignoreFilePath: null,
+  fingerprint: "",
+  isIgnored: () => false
+});
+let loadAntigravityIgnore = () => NOOP_ANTIGRAVITY_IGNORE;
+try {
+  ({ loadAntigravityIgnore } = await import("../context/lib/ignore-rules.js"));
+} catch {
+  // Fail-open when fast/session-start.mjs runs from a standalone isolated copy
+}
+
 // src/utils/exec-utils.ts
 import { spawn } from "node:child_process";
 var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -324,19 +337,21 @@ var MANIFEST_SKIP_SUBDIRS = /* @__PURE__ */ new Set([
 function shortEntryName(name, maxLen = 28) {
   return name.length > maxLen ? `${name.slice(0, maxLen - 3)}...` : name;
 }
-async function getWorkspaceLayout(workspaceDir, topLevelOnly) {
+async function getWorkspaceLayout(workspaceDir, topLevelOnly, ignoreInfo = null) {
   let topEntries;
   try {
     topEntries = await fs.readdir(workspaceDir, { withFileTypes: true });
   } catch {
     return null;
   }
+  const effIgnore = ignoreInfo ?? loadAntigravityIgnore(workspaceDir);
   const filteredTop = topEntries.filter((e) => {
     if (e.name === ".DS_Store") return false;
     if (e.isDirectory()) {
       if (e.name.startsWith(".")) return false;
       if (DEFAULT_IGNORE_DIRS.has(e.name)) return false;
     }
+    if (effIgnore.hasRules && effIgnore.isIgnored(e.name, e.isDirectory())) return false;
     return true;
   }).sort((a, b) => {
     if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
@@ -370,7 +385,10 @@ async function getWorkspaceLayout(workspaceDir, topLevelOnly) {
           withFileTypes: true
         });
         const valid = sub.filter(
-          (s) => s.name !== ".DS_Store" && !(s.isDirectory() && isIgnoredSnapshotSubdir(s.name))
+          (s) =>
+            s.name !== ".DS_Store" &&
+            !(s.isDirectory() && isIgnoredSnapshotSubdir(s.name)) &&
+            !(effIgnore.hasRules && effIgnore.isIgnored(`${entry.name}/${s.name}`, s.isDirectory()))
         ).sort((a, b) => {
           if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
           if (a.isDirectory() && b.isDirectory()) {
@@ -541,13 +559,19 @@ async function detectManifestsInDir(dirPath, prefix) {
   ]);
   return hints;
 }
-async function getProjectManifestSummary(workspaceDir) {
+async function getProjectManifestSummary(workspaceDir, ignoreInfo = null) {
+  const effIgnore = ignoreInfo ?? loadAntigravityIgnore(workspaceDir);
   const rootHints = await detectManifestsInDir(workspaceDir, "");
   const allHints = [...rootHints];
   try {
     const entries = await fs.readdir(workspaceDir, { withFileTypes: true });
     const subdirs = entries.filter(
-      (e) => e.isDirectory() && !e.name.startsWith(".") && !DEFAULT_IGNORE_DIRS.has(e.name) && !MANIFEST_SKIP_SUBDIRS.has(e.name)
+      (e) =>
+        e.isDirectory() &&
+        !e.name.startsWith(".") &&
+        !DEFAULT_IGNORE_DIRS.has(e.name) &&
+        !MANIFEST_SKIP_SUBDIRS.has(e.name) &&
+        !(effIgnore.hasRules && effIgnore.isIgnored(e.name, true))
     ).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 8);
     const nested = await Promise.all(
       subdirs.map(
@@ -589,10 +613,11 @@ export async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
   } catch {
     return null;
   }
+  const ignoreInfo = loadAntigravityIgnore(workspaceDir);
   const [gitSummary, treeSummary, projectSummary] = await Promise.all([
     omitGit ? Promise.resolve(null) : getGitSummary(workspaceDir, gitTimeoutMs),
-    getWorkspaceLayout(workspaceDir, options.topLevelOnly),
-    getProjectManifestSummary(workspaceDir)
+    getWorkspaceLayout(workspaceDir, options.topLevelOnly, ignoreInfo),
+    getProjectManifestSummary(workspaceDir, ignoreInfo)
   ]);
   const header = `[agy-dart startup snapshot] Workspace: ${workspaceDir}`;
   const sections = [header, gitSummary, projectSummary, treeSummary].filter(
@@ -655,7 +680,7 @@ function firstNonEmptyPath(list) {
   }
   return "";
 }
-async function readStdin(timeoutMs = 1500) {
+function readStdin(timeoutMs = 1500) {
   return new Promise((resolve) => {
     const chunks = [];
     let settled = false;

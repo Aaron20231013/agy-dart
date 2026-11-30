@@ -32,6 +32,7 @@ import {
 } from "../context/lib/watchdog.js";
 import { handleStopPayload } from "../hooks/stop.mjs";
 import { closeRuntimeStore, createStandaloneServer } from "../sidecars/dashboard/server.mjs";
+import { readDashboardHtml } from "./helpers/dashboard-html.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -427,7 +428,7 @@ test("v1.5-3: Live PreInvocation + Sidecar /api/cache-diag cross-session calibra
       "hooks/pre-invocation.mjs",
       { conversationId: convB, transcriptPath: txPathB },
       dbPath,
-      { USERPROFILE: fakeHome, HOME: fakeHome, AGY_DART_CACHE_TTL_SEC: "360" }
+      { USERPROFILE: fakeHome, HOME: fakeHome, AGY_DART_CACHE_TTL_SEC: "360", AGY_DART_CACHE_WATCH_INLINE_ALERTS: "1" }
     );
     assert.equal(explicitHook.status, 0);
     const parsedExplicitOut = JSON.parse(explicitHook.stdout);
@@ -525,7 +526,8 @@ test("v1.5-4: Watchdog IDLE high-context TTL expiry desktop alert — zero statS
     assert.equal(n1.title, "agy-dart: KV-Cache Expiring");
     assert.ok(Buffer.byteLength(n1.title, "utf8") <= 60, `Windows BalloonTipTitle must be <=60B: ${n1.title}`);
     assert.ok(Buffer.byteLength(n1.body, "utf8") <= 220, `Notification body must be <=220B: ${n1.body}`);
-    assert.ok(n1.body.includes("85k") && n1.body.includes("~45s"));
+    // PreInvocation at t0 -> Stop at t0+5s -> +255s idle = 260s from cacheOriginTs (~40s left on 300s TTL)
+    assert.ok(n1.body.includes("85k") && n1.body.includes("~40s"));
     assert.equal(n1.body.includes("TOP_SECRET_USER_PROMPT_DO_NOT_LEAK"), false, "User input must NEVER appear in notification");
 
     const winCmd = buildDesktopNotificationCommand({ title: n1.title, body: n1.body, platform: "win32", baseEnv: {} });
@@ -764,7 +766,7 @@ test("v1.5-5: Decoupled stallWatchdog=false + ttlDesktopNotify=true, env precede
     resetConfigCache();
 
     // 3. Verify index.html #kv-ttl-notify-btn & toggleTtlNotify() + cross-session ttlCalibration tooltip in VM
-    const html = fs.readFileSync(path.join(ROOT, "sidecars", "dashboard", "index.html"), "utf8");
+    const html = readDashboardHtml();
     assert.ok(html.includes('id="kv-ttl-notify-btn"'));
     const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
     const mainScript = scriptMatches[scriptMatches.length - 1][1];
@@ -1106,12 +1108,12 @@ test("v1.5-7: Chinese (uiLang='zh') localization across desktop popups, PreInvoc
     resetConfigCache();
     assert.equal(store.getUiLang(), "zh");
 
-    // 2. Live PreInvocation hook emits localized Chinese banners with strictly empty systemMessage: "" (0 model tokens)
+    // 2. Live PreInvocation hook (with opt-in inline alerts) emits localized Chinese banners with strictly empty systemMessage: "" (0 model tokens)
     const hookZh = runHookRaw(
       "hooks/pre-invocation.mjs",
       { conversationId: convId, transcriptPath: txPath },
       dbPath,
-      { USERPROFILE: fakeHome, HOME: fakeHome }
+      { USERPROFILE: fakeHome, HOME: fakeHome, AGY_DART_CACHE_WATCH_INLINE_ALERTS: "1" }
     );
     assert.equal(hookZh.status, 0);
     assert.equal(Buffer.byteLength(hookZh.stderr || "", "utf8"), 0);

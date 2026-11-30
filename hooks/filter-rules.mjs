@@ -5,6 +5,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { truncateUtf8Safe } from "../context/lib/stable-json.js";
+export { truncateUtf8Safe };
 
 let smartCrushJsonFn = null;
 let isJsonLikeFn = null;
@@ -365,6 +367,8 @@ export function extractFailureExcerpt(text, { maxLines = 5, maxBytes = 500 } = {
       anchorPosInSelected = 1;
     }
     chosenIndices.push(firstAnchorIdx);
+    const seenLineTexts = new Set(chosenIndices.map((idx) => lines[idx]));
+    const specSummaryCounterRe = /^ℹ\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/i;
     for (let i = firstAnchorIdx + 1; i < lines.length && chosenIndices.length < lineCap; i++) {
       if (isTapDirectiveResultLine(lines[i])) {
         i = skipTapYamlBlock(entries, i);
@@ -372,11 +376,16 @@ export function extractFailureExcerpt(text, { maxLines = 5, maxBytes = 500 } = {
       }
       if (
         isPassingNoiseLine(lines[i]) ||
+        specSummaryCounterRe.test(lines[i]) ||
         FAILURE_EXCERPT_NON_ANCHOR_RE.test(lines[i]) ||
         FAILURE_EXCERPT_TAP_META_NOISE_RE.test(lines[i])
       ) {
         continue;
       }
+      if (seenLineTexts.has(lines[i])) {
+        continue;
+      }
+      seenLineTexts.add(lines[i]);
       chosenIndices.push(i);
     }
     selectedLines = chosenIndices.map((idx) => lines[idx]);
@@ -444,42 +453,6 @@ export function resolveCdTargetCwd(baseCwd, cdPath) {
     expanded = path.join(os.homedir(), expanded.slice(2));
   }
   return path.resolve(baseCwd || process.cwd(), expanded);
-}
-
-/** Truncate string strictly by UTF-8 byte length without breaking multi-byte characters or stripping legitimate U+FFFD */
-export function truncateUtf8Safe(text, maxBytes) {
-  if (!text) return "";
-  const limit = Number.isFinite(Number(maxBytes)) ? Math.max(0, Math.floor(Number(maxBytes))) : 0;
-  if (limit === 0) return "";
-  const str = String(text);
-  const buf = Buffer.from(str, "utf8");
-  if (buf.length <= limit) return str;
-  let cut = limit;
-  while (cut > 0 && (buf[cut] & 0xc0) === 0x80) {
-    cut -= 1;
-  }
-  if (cut > 0) {
-    let lastLead = cut - 1;
-    while (lastLead > 0 && (buf[lastLead] & 0xc0) === 0x80) {
-      lastLead -= 1;
-    }
-    const lead = buf[lastLead];
-    let expectedLen = 1;
-    if ((lead & 0xe0) === 0xc0) expectedLen = 2;
-    else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
-    else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
-    if (cut - lastLead < expectedLen) {
-      cut = lastLead;
-    }
-  }
-  let out = buf.subarray(0, cut).toString("utf8");
-  if (out.length > 0) {
-    const lastCode = out.charCodeAt(out.length - 1);
-    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-      out = out.slice(0, -1);
-    }
-  }
-  return out;
 }
 
 /** Take strictly the last <= maxBytes UTF-8 bytes without splitting a leading multi-byte character or stripping legitimate U+FFFD */
@@ -3693,8 +3666,9 @@ export function applyFilterRule(ruleId, rawStdout, rawStderr, exitCode = 0, opti
   if (options.note) noteParts.push(options.note);
   const passingTest = exitCode === 0 && (ruleId === "test-runner" || ruleId === "playwright");
   const queryHint = passingTest ? "use ctx_search for details missing from this preview" : "query via agy-dart_context ctx_search";
+  const indexLabel = options.truncatedCapture ? "head+tail output indexed" : "full output indexed";
   const sourceHint = options.sourceId
-    ? ` full output indexed as ${options.sourceId} (${queryHint})`
+    ? ` ${indexLabel} as ${options.sourceId} (${queryHint})`
     : "";
 
   const reserveFooter = Math.max(

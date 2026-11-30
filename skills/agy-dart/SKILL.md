@@ -7,22 +7,22 @@ description: Batch code work, filter logs, search indexed docs and diagnose cont
 
 ## Search, read, edit and verify
 
-Use these tools within the selected workflow. During plan review, use search and reads for discovery. In Antigravity's `call_mcp_tool`, set `ServerName` to `agy-dart_fast` for these operations.
+In Antigravity `call_mcp_tool`, set `ServerName: "agy-dart_fast"` and pass `cwd`.
 
-| Tool | Arguments for common tasks |
+| Tool | Common arguments |
 | --- | --- |
-| `batch_search` | Pass `queries` with `type` (`text`, `regex`, `glob`, `fuzzy` path or read-only `git`) and `pattern`. For text/regex, use `outputMode` (`content`, `files_with_matches` or `count`) and optional `multiline`. Counts are matching lines or, in multiline mode, occurrences. Use `fileType` on text/regex/fuzzy, and `sortBy: "mtime"` for newest-first globs. Limit scope with `path`, `glob`, `contextLines` or `maxResults`. |
-| `read_slices` | Pass `outlines` for symbols or patch hunks, preferably 10–20 files per batch. For 1-based inclusive ranges use `slices: [{path, ranges: [[start, end]]}]` or `lineRanges: ["file:start-end"]`. |
-| `apply_edits` | Pass `edits: [{path, hunks: [{target, replacement}]}]` or use `create` for a new file. Use `dryRun` to preview and `verify` to check after writing. Use `bestEffort` only when committing valid files independently is acceptable. |
-| `run_checks` | Pass `commands: [{name, command}]`, with optional per-command `cwd` and `timeoutSec`. For long builds or async jobs (`WaitMsBeforeAsync <= 2000`, `IsDaemon: true`), use native `run_command` and monitor with `manage_task`. |
+| `batch_search` | `queries: [{type, pattern, ...}]` (`text`/`regex`/`glob`/`fuzzy`/read-only `git`). Options: `outputMode` (`content`/`files_with_matches`/`count`), `multiline`, `fileType`, `sortBy: "mtime"`, `path`, `glob`, `contextLines`, `maxResults`. |
+| `read_slices` | `outlines` (10–20 files/batch for symbols or patch hunks); 1-based ranges via `slices: [{path, ranges: [[s, e]]}]` or `lineRanges: ["file:s-e"]`. |
+| `apply_edits` | `edits: [{path, hunks: [{target, replacement}]}]` or `create`. Use `dryRun` to preview, `verify` to check post-write, `bestEffort` only when partial commits are OK. |
+| `run_checks` | `commands: [{name, command, cwd?, timeoutSec?}]`. Route `>60s`/async jobs (`WaitMsBeforeAsync <= 2000`, `IsDaemon: true`) to native `run_command` + `manage_task`. |
 
-Use `cwd` to select the workspace. The default read guard allows 45 KiB for source, 128 KiB for patches and 16 KB for noisy or minified files. Soft mode offers a one-time retry. Prefer ranged reads for larger files.
+Read guard defaults: 45 KiB source, 128 KiB patches, 16 KB noisy/minified (soft mode allows one retry; prefer ranged reads).
 
 ## Filter large output
 
-On `agy-dart_context`, call `ctx_execute` with a short `intent` first. For inline scripts up to five lines (~400 characters), pass `code` and `language` (JavaScript/Node.js, Python, shell, PowerShell or cmd). JavaScript accepts CommonJS and top-level ESM imports. Set `cwd` and `timeoutSec` as needed (1–300 seconds, default 120).
+On `agy-dart_context`, call `ctx_execute` with `intent` first. Inline `code` (`<=5` lines / ~400 chars) supports `javascript`/`nodejs` (CJS + ESM), `python`, `shell`, `powershell`, `cmd` (`cwd`, `timeoutSec` 1–300, default 120).
 
-For longer scripts, use `write_file` with `<Artifact Directory Path>/scratch/agy_ctx_trace.py` (`<appDataDir>/brain/<conversation-id>/scratch/agy_ctx_trace.py` in Antigravity). On other hosts use a resolved absolute OS temp path outside the repo, such as `"file": "/tmp/agy_ctx_trace.py"` or the user's Windows temp directory. Pass the saved file to `ctx_execute`.
+For longer scripts, write to `<Artifact Directory Path>/scratch/agy_ctx_trace.py` (`<appDataDir>/brain/<conversation-id>/scratch/agy_ctx_trace.py`; non-Antigravity hosts: OS temp outside repo such as `"file": "/tmp/agy_ctx_trace.py"`), then pass `file` + `args`:
 
 ```json
 {
@@ -33,14 +33,14 @@ For longer scripts, use `write_file` with `<Artifact Directory Path>/scratch/agy
 }
 ```
 
-Return only the computed counts, examples or error lines needed. Supported foreground shell commands are filtered to 8.8 KB inline with original exit codes and searchable redacted output. Project filters live in `.agy-dart/filters.json`. When authoring custom filters or external `ctx_execute` scripts, read `examples/filters.json` or `examples/ctx_trace_summary.py` on demand.
+Return only needed counts/errors. Foreground commands filter to `<=8.8 KB` inline with exit codes and searchable redacted logs. Project filters live in `.agy-dart/filters.json`; read `examples/filters.json` or `examples/ctx_trace_summary.py` on demand.
 
 ## Indexed retrieval and recovery
 
-Index Markdown or URLs once with `ctx_index({path, label})` or `ctx_index({url, label})`. For repeated questions use `ctx_search({queries, sourceId, limit, offset})`. Use `ctx_batch({commands, queries})` to search a group of command results. After user compaction, `ctx_resume({})` restores recent source IDs and the last checkpoint. On shared hosts pass the conversation ID as `sessionId` to resume, statistics or purge operations.
+Index docs/URLs once via `ctx_index({path|url, label})`, query via `ctx_search({queries, sourceId, limit, offset})`, or batch commands via `ctx_batch({commands, queries})`. Prefer `/compact <focus>` (and `/btw <question>` for isolated side queries); after compaction call `ctx_resume({})` (`sessionId` on shared hosts).
 
 ## Diagnostics
 
-Open the **agy-dart Context** panel for prompt cache hits, context usage and handoff. Use `ctx_stats` for savings and `ctx_doctor` for effective settings. Configure read guards and optional diff reads in `~/.agy-dart/config.json`. Environment variables override the file. To prune old records use `ctx_purge({scope: "stale", olderThanDays: 14, vacuum: true})`.
+Use the **agy-dart Context** panel for KV-cache hits, context usage, **Safety Monitor** (Issue #1886), and handoff (or `/context` in Antigravity CLI). On `v2.35.1+`, emit `[agy-dart Context](sidecar://agy-dart/dashboard/)` sparingly when surfacing diagnostics or requested—never in routine turns. `ctx_stats` and `ctx_doctor` render inline MCP App cards on `v2.34.0+` UI hosts and compact JSON on CLI/IDE. Override guards, `cliFilter` (`false` under strict enterprise hooks), safety audit (`safetyAudit`, `safetyLogPaths`, `safetyWindowHours`), or diff reads in `~/.agy-dart/config.json` (env overrides file). Prune old DB rows via `ctx_purge({scope: "stale", olderThanDays: 14, vacuum: true})`.
 
-From the source checkout run `npm run prefix:budget`, `npm run cache:audit -- --workspace . --no-live`, `node bin/agy-dart.mjs audit skills --workspace .` or `npm run cache:simulate`. Offline tools are also available when installed with `--with-devtools`. For read-guard blocks, `apply_edits` mismatches/rollbacks, rejected `.agy-dart/filters.json` rules, or KV-cache hit drops, consult `references/error-playbook.md` on demand.
+Devtools CLI (`--with-devtools` or repo): `npm run prefix:budget`, `npm run cache:audit -- --workspace . --no-live`, `npm run safety:audit`, `node bin/agy-dart.mjs audit safety|skills --workspace .`, `npm run cache:simulate`. Keep `agy-dart_fast` in-workspace (use native `read_file` outside workspace for 0 cloud checks); after `git push`, PRs, browser chains, or repeated safety escalations, hand off to a fresh window. For blocks, rollbacks, filter errors, cache drops, or quota burn, read `references/error-playbook.md` on demand.

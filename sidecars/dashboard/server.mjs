@@ -1,4 +1,4 @@
-import { suppressSqliteExperimentalWarning } from "../../hooks/compile-cache.mjs";
+import { isSameFilePath, suppressSqliteExperimentalWarning } from "../../hooks/compile-cache.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,22 +6,54 @@ import http from "node:http";
 import os from "node:os";
 import { execFile, execSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { getEffectiveConfig } from "../../context/lib/config.js";
+import { VERSION_ROUTE, readLocalVersion } from "./version-check.mjs";
+import { UPDATE_MARKER_NAME, UPDATE_ROUTE, hasActiveUpdateMarker } from "./version-update.mjs";
+import { createHostLivenessGuard } from "./host-liveness.mjs";
+import {
+  isAllowedHostHeader,
+  isAllowedOriginHeader,
+  isAllowedRefererHeader,
+  isCrossSiteFetchHeader,
+  isJsonContentType,
+  isUncPath,
+  MAX_REQUEST_BODY_BYTES,
+  readBoundedJsonBody,
+  resolveStandalonePort,
+  resolveTargetSession,
+  sendJson,
+  shouldUseSidecarApp,
+  timingSafeTokenMatch,
+  validateAndNormalizeSearchInput,
+  validateStringFields
+} from "./http-security.mjs";
+import { AUTO_UPDATE_ROUTE, createUpdateCoordinator } from "./update-coordinator.mjs";
+import { getConfigSnapshot, getEffectiveConfig } from "../../context/lib/config.js";
+import {
+  clearConversationApiBackoff,
+  getConversationViaApi,
+  isConversationApiUnsupportedBackedOff,
+  isConversationServiceConfigured,
+  markConversationApiUnsupported,
+  resolveConversationApiEndpointKey
+} from "../../context/lib/conversation-api.js";
 import { executionReceiptsFromSteps, fastToolClaimsFromSteps } from "../../context/lib/execution-receipts.js";
 import { buildHandoffBrief, inferWorkspaceFromStore } from "../../context/lib/handoff.js";
 import {
-  buildStatusLineSetupInfo,
-  collectLocalRollingUsage,
-  projectQuotaSnapshot,
-  readStatusLineQuotaSnapshot
-} from "../../context/lib/quota.js";
+  auditSafetyMonitor,
+  formatSafetyAuditMarkdown,
+  resetSafetyAuditCache
+} from "../../context/lib/safety-monitor-audit.js";
 import {
   DEFAULT_STALE_LEASE_MS,
   WatchdogMonitor,
+  clearConversationSummaryCache,
   collectChildSubagentActivity,
   classifyTranscriptGenesisFile,
+  computeEffectiveKeepaliveMinRemainSec,
+  hasPendingKeepaliveColdCheck,
   inspectLatestTurnInSteps,
   isHeadlessWorkerPrompt,
+  isKeepalivePendingAckActive,
   isKeepaliveTurnFlushedForRound,
   isSameWorkspacePath,
   isTrajectoryMetadataSubagent,
@@ -31,16 +63,19 @@ import {
   readWatchdogTranscriptTail,
   resolveCandidateTranscriptPath,
   resolveTrustedCheckpointSessionId,
+  sendDesktopNotification,
   WATCHDOG_PHASES,
   writeWatchdogLeaseIfUnchanged
 } from "../../context/lib/watchdog.js";
 import {
   analyzeTranscriptCache,
+  clearTranscriptScanCache,
   computeCacheWarmth,
   CONTEXT_CRITICAL_TOKENS,
   CONTEXT_WARN_TOKENS,
   createEmptyContextComposition,
   createEmptyDriftBreakdown,
+  createEmptyShortGapColdSummary,
   createEmptySubagentBreakdown,
   DEFAULT_CACHE_TTL_SEC,
   findTranscriptForConversation,
@@ -58,13 +93,32 @@ const { ContextModeStore, FILE_CATEGORIES } = await import("../../context/lib/st
 
 const __selfPath = path.resolve(fileURLToPath(import.meta.url));
 const __dirname = path.dirname(__selfPath);
-const PLUGIN_ROOT = path.resolve(__dirname, "..", "..");
 const HTML_FILE = path.join(__dirname, "index.html");
 const CUSTOM_THEME_CSS_FILE = path.join(__dirname, "custom-theme.css");
-export const MAX_REQUEST_BODY_BYTES = 64 * 1024;
-const OVERSIZED_BODY_DRAIN_TIMEOUT_MS = 5_000;
+const UI_DIR = path.join(__dirname, "ui");
+export const UI_STATIC_ASSETS = Object.freeze({
+  "/ui/styles.css": Object.freeze({ file: path.join(UI_DIR, "styles.css"), contentType: "text/css; charset=utf-8" }),
+  "/ui/theme-init.js": Object.freeze({ file: path.join(UI_DIR, "theme-init.js"), contentType: "application/javascript; charset=utf-8" }),
+  "/ui/i18n.js": Object.freeze({ file: path.join(UI_DIR, "i18n.js"), contentType: "application/javascript; charset=utf-8" }),
+  "/ui/search-state.js": Object.freeze({ file: path.join(UI_DIR, "search-state.js"), contentType: "application/javascript; charset=utf-8" }),
+  "/ui/theme-nav.js": Object.freeze({ file: path.join(UI_DIR, "theme-nav.js"), contentType: "application/javascript; charset=utf-8" }),
+  "/ui/app.js": Object.freeze({ file: path.join(UI_DIR, "app.js"), contentType: "application/javascript; charset=utf-8" })
+});
+const uiAssetCache = new Map();
 const SIDECAR_CSRF_TOKEN = crypto.randomBytes(24).toString("hex");
-const QUOTA_LOCAL_CACHE_TTL_MS = 15_000;
+export {
+  AUTO_UPDATE_ROUTE,
+  isAllowedHostHeader,
+  isAllowedOriginHeader,
+  isAllowedRefererHeader,
+  isCrossSiteFetchHeader,
+  isJsonContentType,
+  MAX_REQUEST_BODY_BYTES,
+  readBoundedJsonBody,
+  resolveStandalonePort,
+  shouldUseSidecarApp,
+  timingSafeTokenMatch
+};
 
 let _runtimeStore = null;
 let _appStartTime = null;
@@ -72,9 +126,6 @@ let _hostStartTime = null;
 let _runtimeInitialized = false;
 let _watchdogMonitor = null;
 const _convProjectIdCache = new Map();
-const _quotaFileUsageCache = new Map();
-let _quotaLocalRollupCache = null;
-let _quotaRefreshScheduled = false;
 
 function runAgentApiAsync(args, { projectId = "", timeoutMs = 12000 } = {}) {
   const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
@@ -167,10 +218,43 @@ function isSidecarConversationKilled(conversationId, { store = null, transcriptP
   return Boolean(summary.killed);
 }
 
+function isSidecarConversationArchived(conversationId, { store = null, transcriptPath = "", allowDefaultDb = null } = {}) {
+  if (!conversationId || conversationId === "__unbound__" || !isSafeConversationId(conversationId)) {
+    return false;
+  }
+  const activeStore = store || _runtimeStore;
+  const effectiveAllowDefaultDb = allowDefaultDb !== null ? Boolean(allowDefaultDb) : isDefaultRuntimeStoreDb(activeStore);
+  const lease = activeStore ? readWatchdogLease(activeStore, conversationId) : null;
+  const txPath = transcriptPath || lease?.transcriptPath || "";
+  if (!effectiveAllowDefaultDb && !txPath) return false;
+  const summary = lookupConversationSummary(conversationId, {
+    transcriptPath: txPath,
+    allowDefaultDb: effectiveAllowDefaultDb,
+    checkArchived: true
+  });
+  return Boolean(summary.archived);
+}
+
+function isMetadataTruthyFlag(val) {
+  if (val === true) return true;
+  if (typeof val === "number") return Number.isFinite(val) && val > 0;
+  if (typeof val === "string") {
+    const trimmed = val.trim().toLowerCase();
+    return trimmed === "true" || /^[1-9]\d*$/.test(trimmed);
+  }
+  return false;
+}
+
 export async function sendSidecarKeepaliveMessage(
   conversationId,
   message,
-  { execFn = runAgentApiAsync, allowDefaultSummaryDb = null } = {}
+  {
+    execFn = runAgentApiAsync,
+    allowDefaultSummaryDb = null,
+    getConversationFn = null,
+    lsAddress = "",
+    csrfToken = ""
+  } = {}
 ) {
   if (!isSafeConversationId(conversationId) || /^-/.test(conversationId) || conversationId === "__unbound__") {
     return { ok: false, error: "invalid_conversation_id" };
@@ -188,39 +272,109 @@ export async function sendSidecarKeepaliveMessage(
     _convProjectIdCache.delete(conversationId);
     return { ok: false, skippedKilled: true, error: "killed_conversation_keepalive_suppressed" };
   }
+  if (isSidecarConversationArchived(conversationId, { allowDefaultDb: allowDefaultSummaryDb })) {
+    _convProjectIdCache.delete(conversationId);
+    return { ok: false, skippedArchived: true, error: "archived_conversation_keepalive_suppressed" };
+  }
 
   const cachedProjectId = _convProjectIdCache.get(conversationId) || "";
   let projectId = "";
   let hasMetadata = false;
-  try {
-    const metaRes = await execFn(["get-conversation-metadata", conversationId], { timeoutMs: 8000 });
-    const metaEvent = metaRes?.response?.conversationMetadata || metaRes?.response?.conversation_metadata;
-    const metaObj = metaEvent?.metadata && typeof metaEvent.metadata === "object" ? metaEvent.metadata : metaEvent || {};
-    hasMetadata = Boolean(metaEvent && typeof metaObj === "object" && !Array.isArray(metaObj) && Object.keys(metaObj).length);
-    if (isTrajectoryMetadataSubagent(conversationId, metaEvent || metaObj)) {
-      _convProjectIdCache.delete(conversationId);
-      return { ok: false, skippedSubagent: true, error: "subagent_keepalive_suppressed" };
-    }
-    if (
-      metaObj.killed === true ||
-      metaEvent?.killed === true ||
-      (Number.isFinite(Number(metaObj.killed)) && Number(metaObj.killed) > 0) ||
-      (Number.isFinite(Number(metaEvent?.killed)) && Number(metaEvent?.killed) > 0)
-    ) {
-      _convProjectIdCache.delete(conversationId);
-      return { ok: false, skippedKilled: true, error: "killed_conversation_keepalive_suppressed" };
-    }
-    const resolvedId = metaObj.projectId || metaObj.project_id || "";
-    if (typeof resolvedId === "string" && resolvedId.trim()) {
-      projectId = resolvedId.trim();
-      if (_convProjectIdCache.size >= 100 && !_convProjectIdCache.has(conversationId)) {
-        const oldest = _convProjectIdCache.keys().next().value;
-        if (oldest !== undefined) _convProjectIdCache.delete(oldest);
+  let apiHandledMetadata = false;
+
+  const shouldTryConvApi =
+    typeof getConversationFn === "function" ||
+    Boolean(lsAddress && csrfToken) ||
+    (execFn === runAgentApiAsync && isConversationServiceConfigured(process.env));
+  const convApiEndpointKey = shouldTryConvApi
+    ? resolveConversationApiEndpointKey({ lsAddress, customFn: getConversationFn })
+    : null;
+
+  if (shouldTryConvApi && !isConversationApiUnsupportedBackedOff(convApiEndpointKey)) {
+    try {
+      const apiRes =
+        typeof getConversationFn === "function"
+          ? await getConversationFn(conversationId)
+          : await getConversationViaApi(conversationId, { lsAddress, csrfToken });
+      if (apiRes?.unsupported) {
+        markConversationApiUnsupported(convApiEndpointKey);
       }
-      _convProjectIdCache.set(conversationId, projectId);
+      if (apiRes && apiRes.ok && apiRes.found) {
+        hasMetadata = true;
+        apiHandledMetadata = true;
+        if (apiRes.isSubagent) {
+          _convProjectIdCache.delete(conversationId);
+          return { ok: false, skippedSubagent: true, error: "subagent_keepalive_suppressed", source: "conversation_api" };
+        }
+        if (apiRes.archived) {
+          _convProjectIdCache.delete(conversationId);
+          return { ok: false, skippedArchived: true, error: "archived_conversation_keepalive_suppressed", source: "conversation_api" };
+        }
+        if (apiRes.isRunning || apiRes.isCancelling) {
+          return {
+            ok: false,
+            skippedActiveRun: true,
+            runState: apiRes.runState,
+            error: "active_run_keepalive_suppressed",
+            source: "conversation_api"
+          };
+        }
+        if (typeof apiRes.projectId === "string" && apiRes.projectId.trim()) {
+          projectId = apiRes.projectId.trim();
+          if (_convProjectIdCache.size >= 100 && !_convProjectIdCache.has(conversationId)) {
+            const oldest = _convProjectIdCache.keys().next().value;
+            if (oldest !== undefined) _convProjectIdCache.delete(oldest);
+          }
+          _convProjectIdCache.set(conversationId, projectId);
+        }
+      }
+    } catch {
+      // Fail-open to legacy agentapi metadata check
     }
-  } catch {
-    // A locally identified primary chat can still use its cached or ambient project.
+  }
+
+  if (!apiHandledMetadata) {
+    try {
+      const metaRes = await execFn(["get-conversation-metadata", conversationId], { timeoutMs: 8000 });
+      const metaEvent = metaRes?.response?.conversationMetadata || metaRes?.response?.conversation_metadata;
+      const metaObj = metaEvent?.metadata && typeof metaEvent.metadata === "object" ? metaEvent.metadata : metaEvent || {};
+      hasMetadata = Boolean(metaEvent && typeof metaObj === "object" && !Array.isArray(metaObj) && Object.keys(metaObj).length);
+      if (isTrajectoryMetadataSubagent(conversationId, metaEvent || metaObj)) {
+        _convProjectIdCache.delete(conversationId);
+        return { ok: false, skippedSubagent: true, error: "subagent_keepalive_suppressed" };
+      }
+      if (
+        metaObj.killed === true ||
+        metaEvent?.killed === true ||
+        (Number.isFinite(Number(metaObj.killed)) && Number(metaObj.killed) > 0) ||
+        (Number.isFinite(Number(metaEvent?.killed)) && Number(metaEvent?.killed) > 0)
+      ) {
+        _convProjectIdCache.delete(conversationId);
+        return { ok: false, skippedKilled: true, error: "killed_conversation_keepalive_suppressed" };
+      }
+      const metaAnnotations =
+        (metaObj.annotations && typeof metaObj.annotations === "object" ? metaObj.annotations : null) ||
+        (metaEvent?.annotations && typeof metaEvent.annotations === "object" ? metaEvent.annotations : null);
+      if (
+        isMetadataTruthyFlag(metaObj.archived) ||
+        isMetadataTruthyFlag(metaEvent?.archived) ||
+        isMetadataTruthyFlag(metaAnnotations?.archived)
+      ) {
+        _convProjectIdCache.delete(conversationId);
+        return { ok: false, skippedArchived: true, error: "archived_conversation_keepalive_suppressed" };
+      }
+      const resolvedId = metaObj.projectId || metaObj.project_id || "";
+      if (typeof resolvedId === "string" && resolvedId.trim()) {
+        projectId = resolvedId.trim();
+        if (_convProjectIdCache.size >= 100 && !_convProjectIdCache.has(conversationId)) {
+          const oldest = _convProjectIdCache.keys().next().value;
+          if (oldest !== undefined) _convProjectIdCache.delete(oldest);
+        }
+        _convProjectIdCache.set(conversationId, projectId);
+      }
+    } catch {
+      // A locally identified primary chat can still use its cached or ambient project.
+    }
   }
   if (!hasMetadata && localIdentity === "unknown") {
     return { ok: false, error: "conversation_identity_unavailable" };
@@ -285,9 +439,12 @@ export function closeRuntimeStore() {
   stopWatchdogMonitor();
   _convProjectIdCache.clear();
   claimedTranscriptStatCache.clear();
-  _quotaFileUsageCache.clear();
-  _quotaLocalRollupCache = null;
-  _quotaRefreshScheduled = false;
+  clearConversationSummaryCache();
+  clearTranscriptScanCache();
+  clearConversationApiBackoff();
+  cachedSafetyAudit = { ts: 0, report: null };
+  resetSafetyAuditCache();
+  updateCoordinator.resetUpdateState();
   if (_runtimeStore) {
     try {
       _runtimeStore.close();
@@ -317,156 +474,6 @@ function getRuntimeStore() {
   return _runtimeStore;
 }
 
-const LOCAL_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
-const LOCAL_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
-
-export function isAllowedHostHeader(hostHeader) {
-  if (typeof hostHeader !== "string") return false;
-  return LOCAL_HOST_RE.test(hostHeader.trim());
-}
-
-export function isAllowedOriginHeader(originHeader, hostHeader = null) {
-  if (originHeader === undefined || originHeader === null || originHeader === "") return true;
-  if (typeof originHeader !== "string") return false;
-  const trimmed = originHeader.trim();
-  if (!LOCAL_ORIGIN_RE.test(trimmed)) return false;
-  try {
-    const originUrl = new URL(trimmed);
-    if (originUrl.protocol !== "http:") return false;
-    if (typeof hostHeader === "string" && hostHeader.trim()) {
-      const reqHostUrl = new URL(`http://${hostHeader.trim()}`);
-      if (originUrl.hostname.toLowerCase() !== reqHostUrl.hostname.toLowerCase()) return false;
-      const originPort = originUrl.port || "80";
-      const hostPort = reqHostUrl.port || "80";
-      if (originPort !== hostPort) return false;
-    }
-  } catch {
-    return false;
-  }
-  return true;
-}
-
-export function isAllowedRefererHeader(refererHeader, hostHeader = null) {
-  if (refererHeader === undefined || refererHeader === null || refererHeader === "") return true;
-  if (typeof refererHeader !== "string") return false;
-  const trimmed = refererHeader.trim();
-  if (!trimmed) return true;
-  try {
-    const refUrl = new URL(trimmed);
-    return isAllowedOriginHeader(refUrl.origin, hostHeader);
-  } catch {
-    return false;
-  }
-}
-
-export function isCrossSiteFetchHeader(secFetchSite, { allowSameSite = false } = {}) {
-  if (secFetchSite === undefined || secFetchSite === null) return false;
-  if (typeof secFetchSite !== "string") return true;
-  const normalized = secFetchSite.trim().toLowerCase();
-  if (!normalized || normalized === "same-origin" || normalized === "none") return false;
-  if (allowSameSite && normalized === "same-site") return false;
-  return true;
-}
-
-export function isJsonContentType(contentType) {
-  return typeof contentType === "string" && /^application\/json(?:\s*;|$)/i.test(contentType.trim());
-}
-
-export function timingSafeTokenMatch(provided, expected) {
-  if (typeof provided !== "string" || typeof expected !== "string" || !provided || !expected) {
-    return false;
-  }
-  const a = Buffer.from(provided, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-
-function discardOversizedBody(req) {
-  req.resume();
-  if (req.complete || req.destroyed) return;
-  // Let a normal upload finish after the 413, but bound time spent draining an unfinished one.
-  const timer = setTimeout(() => {
-    if (!req.complete && !req.destroyed) req.destroy();
-  }, OVERSIZED_BODY_DRAIN_TIMEOUT_MS);
-  timer.unref();
-  const cancelTimer = () => clearTimeout(timer);
-  req.once("end", cancelTimer);
-  req.once("close", cancelTimer);
-}
-
-export function readBoundedJsonBody(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
-  return new Promise((resolve) => {
-    const rawContentLen = req.headers?.["content-length"];
-    if (rawContentLen !== undefined) {
-      const declaredLen = Number(rawContentLen);
-      if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-        req.on("error", () => {});
-        discardOversizedBody(req);
-        resolve({ ok: false, status: 413, error: `Request body exceeds ${Math.round(maxBytes / 1024)} KB limit` });
-        return;
-      }
-    }
-    const chunks = [];
-    let totalBytes = 0;
-    let settled = false;
-    let overflowed = false;
-
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
-
-    req.on("data", (chunk) => {
-      if (overflowed) return;
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
-      totalBytes += buf.length;
-      if (totalBytes > maxBytes) {
-        overflowed = true;
-        chunks.length = 0;
-        discardOversizedBody(req);
-        finish({ ok: false, status: 413, error: `Request body exceeds ${Math.round(maxBytes / 1024)} KB limit` });
-        return;
-      }
-      chunks.push(buf);
-    });
-
-    req.on("end", () => {
-      if (overflowed || settled) return;
-      const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (!raw) {
-        finish({ ok: true, data: {} });
-        return;
-      }
-      try {
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          finish({ ok: false, status: 400, error: "Request body must be a JSON object" });
-          return;
-        }
-        finish({ ok: true, data: parsed });
-      } catch (err) {
-        finish({ ok: false, status: 400, error: err instanceof Error ? err.message : "Invalid JSON body" });
-      }
-    });
-
-    req.on("error", (err) => {
-      finish({ ok: false, status: 400, error: err instanceof Error ? err.message : "Request stream error" });
-    });
-
-    req.on("aborted", () => {
-      finish({ ok: false, status: 400, error: "Request stream aborted" });
-    });
-
-    req.on("close", () => {
-      if (!settled && !req.complete) {
-        finish({ ok: false, status: 400, error: "Request stream closed prematurely" });
-      }
-    });
-  });
-}
-
 let cachedPkgVersion = null;
 let cachedHtmlTemplate = { mtimeMs: -1, size: -1, withVer: "" };
 let cachedCustomThemeCss = { mtimeMs: -1, size: -1, css: "" };
@@ -485,6 +492,61 @@ function getCustomThemeCss() {
   } catch {
     cachedCustomThemeCss = { mtimeMs: -1, size: -1, css: "" };
     return "";
+  }
+}
+
+export function invalidateVersionCache() {
+  cachedPkgVersion = null;
+  cachedHtmlTemplate = { mtimeMs: -1, size: -1, withVer: "" };
+  cachedCustomThemeCss = { mtimeMs: -1, size: -1, css: "" };
+  uiAssetCache.clear();
+}
+
+export function getStaticUiAsset(pathname) {
+  if (typeof pathname !== "string" || !Object.prototype.hasOwnProperty.call(UI_STATIC_ASSETS, pathname)) {
+    return null;
+  }
+  const spec = UI_STATIC_ASSETS[pathname];
+  try {
+    const st = fs.statSync(spec.file);
+    const cached = uiAssetCache.get(pathname);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return { contentType: spec.contentType, body: cached.body };
+    }
+    const body = fs.readFileSync(spec.file, "utf8");
+    uiAssetCache.set(pathname, { mtimeMs: st.mtimeMs, size: st.size, body });
+    return { contentType: spec.contentType, body };
+  } catch {
+    return null;
+  }
+}
+
+export function registerSidecarUiAssets(app, ResponseCtor = null) {
+  if (!app || typeof app.page !== "function") return;
+  for (const [routePath, spec] of Object.entries(UI_STATIC_ASSETS)) {
+    app.page(routePath, () => {
+      const asset = getStaticUiAsset(routePath);
+      if (!asset) {
+        return ResponseCtor
+          ? new ResponseCtor("Not Found", {
+              contentType: "text/plain; charset=utf-8",
+              status: 404,
+              headers: { "X-Content-Type-Options": "nosniff" }
+            })
+          : "";
+      }
+      if (ResponseCtor) {
+        return new ResponseCtor(asset.body, {
+          contentType: spec.contentType,
+          status: 200,
+          headers: {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff"
+          }
+        });
+      }
+      return asset.body;
+    });
   }
 }
 
@@ -521,68 +583,7 @@ function getRenderedHtml(csrfToken = SIDECAR_CSRF_TOKEN) {
   return withVer.includes("</head>") ? withVer.replace("</head>", tokenMeta) : withVer;
 }
 
-const MAX_SEARCH_QUERIES = 20;
-const MAX_SEARCH_QUERY_CHARS = 256;
-
-function isUncPath(p) {
-  return typeof p === "string" && /^[\\/]{2}/.test(p.trim());
-}
-
-function validateStringFields(data, fields) {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return { ok: true };
-  for (const field of fields) {
-    const val = data[field];
-    if (val !== undefined && val !== null && typeof val !== "string") {
-      return { ok: false, error: `Field '${field}' must be a string` };
-    }
-  }
-  return { ok: true };
-}
-
-function validateAndNormalizeSearchInput(data) {
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
-    return { ok: false, error: "Request body must be a JSON object" };
-  }
-  if (data.queries !== undefined) {
-    if (!Array.isArray(data.queries)) {
-      return { ok: false, error: "Field 'queries' must be an array of strings" };
-    }
-    if (data.queries.length > MAX_SEARCH_QUERIES) {
-      return { ok: false, error: `At most ${MAX_SEARCH_QUERIES} search queries are allowed per request` };
-    }
-    const queries = [];
-    for (const q of data.queries) {
-      if (typeof q !== "string") {
-        return { ok: false, error: "Each item in 'queries' must be a string" };
-      }
-      queries.push(q.slice(0, MAX_SEARCH_QUERY_CHARS));
-    }
-    return { ok: true, queries };
-  }
-  if (data.query !== undefined && data.query !== null && typeof data.query !== "string") {
-    return { ok: false, error: "Field 'query' must be a string" };
-  }
-  return { ok: true, queries: [typeof data.query === "string" ? data.query.slice(0, MAX_SEARCH_QUERY_CHARS) : ""] };
-}
-
-function resolveTargetSession(data, defaultConvId = "default") {
-  const safeSessionId = typeof data?.sessionId === "string" ? data.sessionId : "";
-  const safeConvId = typeof data?.conversationId === "string" ? data.conversationId : "";
-  const rawScope = typeof data?.scope === "string" && data.scope.trim() ? data.scope.trim() : "";
-  const scope =
-    rawScope === "all"
-      ? "lifetime"
-      : rawScope === "session"
-        ? "app"
-        : rawScope || (safeSessionId === "all" ? "lifetime" : safeSessionId === "app" ? "app" : "conversation");
-  const convId =
-    safeConvId ||
-    (safeSessionId && safeSessionId !== "all" && safeSessionId !== "app" ? safeSessionId : defaultConvId || "default");
-  let targetSid = convId;
-  if (scope === "lifetime" || scope === "all") targetSid = "all";
-  else if (scope === "app" || scope === "session") targetSid = "app";
-  return { scope, convId, targetSid };
-}
+// HTTP header/body/session validators imported from ./http-security.mjs
 
 const claimedTranscriptStatCache = new Map(); // `${dbPath}|${txPath}` -> `${mtimeMs}:${size}`
 const MAX_CLAIMED_TX_CACHE_ENTRIES = 128;
@@ -707,19 +708,27 @@ function syncConversationFamilyTranscripts(store, convId) {
 function getStatsPayload(data, defaultConvId = "default") {
   const store = getRuntimeStore();
   const appStartTime = getAppStartTime();
-  const { scope, convId, targetSid } = resolveTargetSession(data, defaultConvId);
+  const unboundHostTab = isUnboundSidecarHostRequest(data);
+  const { scope, convId, targetSid } = resolveTargetSession(
+    data,
+    unboundHostTab ? "__unbound__" : defaultConvId
+  );
   const isLifetimeScope = scope === "lifetime" || scope === "all";
   const isAppScope = scope === "app" || scope === "session";
   const effectiveConvId =
-    !isLifetimeScope && !isAppScope && typeof store.resolveRootSessionId === "function"
+    !isLifetimeScope && !isAppScope && !unboundHostTab && typeof store.resolveRootSessionId === "function"
       ? store.resolveRootSessionId(convId)
-      : convId;
+      : unboundHostTab && !isLifetimeScope && !isAppScope
+        ? "__unbound__"
+        : convId;
   const statsTargetSid = isLifetimeScope ? "all" : isAppScope ? "app" : effectiveConvId;
   let stats;
   if (isLifetimeScope) {
     stats = store.getStats("all");
   } else if (isAppScope) {
     stats = store.getStats("app", { sinceTs: appStartTime });
+  } else if (effectiveConvId === "__unbound__") {
+    stats = store.getStats("__unbound__");
   } else {
     syncConversationFamilyTranscripts(store, effectiveConvId);
     stats = store.getStats(effectiveConvId);
@@ -728,14 +737,26 @@ function getStatsPayload(data, defaultConvId = "default") {
   stats.scope = scope;
   stats.conversationId = convId;
   stats.appStartTime = appStartTime;
-  stats.conversationCutoffBytes = store.getCutoff(convId);
-  stats.appCutoffBytes = store.getCutoff("app");
-  stats.globalCutoffBytes = store.getCutoff(null);
+  const readCutoffInfo = (sid) =>
+    typeof store.getCutoffInfo === "function"
+      ? store.getCutoffInfo(sid)
+      : { cutoffBytes: store.getCutoff(sid), source: "default", savedCutoffBytes: null, overriddenBy: null };
+  const convCutoffInfo = readCutoffInfo(convId);
+  const appCutoffInfo = readCutoffInfo("app");
+  const globalCutoffInfo = readCutoffInfo(null);
+  stats.conversationCutoffBytes = convCutoffInfo.cutoffBytes;
+  stats.appCutoffBytes = appCutoffInfo.cutoffBytes;
+  stats.globalCutoffBytes = globalCutoffInfo.cutoffBytes;
+  stats.conversationCutoffSource = convCutoffInfo.source;
+  stats.appCutoffSource = appCutoffInfo.source;
+  stats.globalCutoffSource = globalCutoffInfo.source;
+  stats.savedGlobalCutoffBytes = globalCutoffInfo.savedCutoffBytes ?? null;
   stats.hasConversationCutoffOverride = store.hasCutoffOverride(convId);
   stats.hasAppCutoffOverride = store.hasCutoffOverride("app");
-  stats.cutoffBytes = isLifetimeScope
-    ? stats.globalCutoffBytes
-    : (isAppScope ? stats.appCutoffBytes : stats.conversationCutoffBytes);
+  const activeCutoffInfo = isLifetimeScope ? globalCutoffInfo : (isAppScope ? appCutoffInfo : convCutoffInfo);
+  stats.cutoffBytes = activeCutoffInfo.cutoffBytes;
+  stats.cutoffSource = activeCutoffInfo.source;
+  stats.cutoffOverriddenBy = activeCutoffInfo.overriddenBy ?? null;
 
   stats.conversationExemptExtensions = store.getExemptExtensions(convId);
   stats.appExemptExtensions = store.getExemptExtensions("app");
@@ -772,23 +793,45 @@ function getStatsPayload(data, defaultConvId = "default") {
   stats.noiseMaxReadBytes = effCfg.noiseMaxReadBytes ?? 16384;
   stats.reviewMaxReadBytes = effCfg.reviewMaxReadBytes ?? 131072;
   stats.shellDumpMaxBytes = effCfg.shellDumpMaxBytes ?? 16384;
-  if (typeof store.getCutoffInfo === "function") {
-    stats.cutoffSource = store.getCutoffInfo(isLifetimeScope ? null : targetSid).source;
-  }
   stats.isPaused = store.isPaused(targetSid);
   stats.cliFilterEnabled = store.isCliFilterEnabled(targetSid);
   stats.readDedupEnabled = store.isReadDedupEnabled(targetSid);
+  try {
+    stats.settingsInfo = typeof store.getCoreSettingsInfo === "function" ? store.getCoreSettingsInfo(targetSid) : null;
+  } catch {
+    stats.settingsInfo = null;
+  }
+  try {
+    stats.storageHealth = typeof store.getStorageHealth === "function" ? store.getStorageHealth() : null;
+  } catch {
+    stats.storageHealth = null;
+  }
   const sinceOpts = scope === "app" || scope === "session" ? { sinceTs: appStartTime } : {};
   stats.ghost = store.getGhostStats(statsTargetSid, sinceOpts);
   stats.featureRoi = store.getFeatureRoi(statsTargetSid, { ...sinceOpts, ghost: stats.ghost });
   try {
     stats.starPrompt = store.evaluateStarPrompt({ markTriggered: true });
   } catch {}
-  try {
-    stats.quota = getQuotaPayload({ forceRefresh: Boolean(data?.forceRefresh), allowNonBlocking: true });
-  } catch {}
 
   stats.version = getPackageVersion();
+  stats.autoUpdateCheckEnabled = isAutoUpdateCheckEnabled();
+  try {
+    stats.autoUpdateInstall = store.getAutoUpdateInstallInfo();
+    const autoState = store.getAutoUpdateRuntimeState();
+    const localVer = readLocalVersion() || stats.version;
+    stats.autoUpdateNotice =
+      autoState.lastAutoUpdatedVersion && (!localVer || autoState.lastAutoUpdatedVersion === localVer)
+        ? {
+            version: autoState.lastAutoUpdatedVersion,
+            previousVersion: autoState.lastAutoUpdatedFrom || "",
+            updatedAt: autoState.lastAutoUpdatedAt || "",
+            releaseUrl: autoState.lastAutoUpdatedUrl || ""
+          }
+        : null;
+  } catch {
+    stats.autoUpdateInstall = { enabled: false, source: "default" };
+    stats.autoUpdateNotice = null;
+  }
 
   return stats;
 }
@@ -840,6 +883,14 @@ function refreshWallClockTtl(diag, explicitTtlSec) {
     coldCompactTokens: diag.coldCompactTokens || 60000,
     delayHotMinTokens: diag.delayHotMinTokens || 30000
   });
+  const hasActiveCheckIssue = Boolean(
+    diag?.checkStatus?.latestCheck?.outcome === "timeout" ||
+      diag?.checkStatus?.latestCheck?.outcome === "fail" ||
+      (Array.isArray(diag?.checkStatus?.unresolvedFailures) && diag.checkStatus.unresolvedFailures.length > 0) ||
+      (diag?.loopWatch?.editFailOscillations || 0) >= 2
+  );
+  const effectiveCompactAdvice =
+    compactAdvice === "delay_hot_cache" && hasActiveCheckIssue ? "none" : compactAdvice;
   return {
     ...diag,
     cacheTtlSec: safeTtl,
@@ -847,8 +898,83 @@ function refreshWallClockTtl(diag, explicitTtlSec) {
     ttlRemainingSec,
     ttlStatus,
     cacheTemperature,
-    compactAdvice,
+    compactAdvice: effectiveCompactAdvice,
     serverNowMs: nowMs
+  };
+}
+
+function createEmptyCheckStatus() {
+  return {
+    latestCheck: null,
+    latestRealFailure: null,
+    unresolvedFailures: [],
+    checksByKind: {},
+    history: [],
+    hasConfirmedResult: false
+  };
+}
+
+function sanitizeCheckRecord(rec, allowRawExcerpts = false) {
+  if (!rec || typeof rec !== "object") return null;
+  const copy = {
+    outcome: rec.outcome || "",
+    kind: rec.kind || "check",
+    checkKey: typeof rec.checkKey === "string" ? rec.checkKey : "",
+    name: rec.name || "",
+    command: rec.command || "",
+    exitCode: rec.exitCode ?? null,
+    missingDetails: Boolean(rec.missingDetails),
+    missingFailureCount: Math.max(0, Number(rec.missingFailureCount || 0)),
+    summaryHeader: typeof rec.summaryHeader === "string" ? rec.summaryHeader : "",
+    ...(Array.isArray(rec.batchNames) && rec.batchNames.length > 0 ? { batchNames: rec.batchNames.slice(0, 4) } : {}),
+    ...(Array.isArray(rec.batchKeys) && rec.batchKeys.length > 0 ? { batchKeys: rec.batchKeys.slice(0, 12) } : {}),
+    files: Array.isArray(rec.files) ? rec.files.slice(0, 3) : [],
+    editEpoch: rec.editEpoch ?? 0,
+    launchStep: rec.launchStep ?? rec.stepIndex ?? -1,
+    stepIndex: rec.stepIndex ?? -1,
+    seq: rec.seq ?? 0,
+    at: rec.at || null
+  };
+  if (rec.stale === true) {
+    copy.stale = true;
+    copy.staleReason = rec.staleReason || null;
+  }
+  if (allowRawExcerpts) {
+    copy.firstErrorLine = typeof rec.firstErrorLine === "string" ? rec.firstErrorLine : "";
+    copy.errorExcerpt = typeof rec.errorExcerpt === "string" ? rec.errorExcerpt : "";
+  } else {
+    copy.firstErrorLine = "";
+    copy.errorExcerpt = "";
+  }
+  return copy;
+}
+
+function sanitizeCheckStatusForScope(rawCheckStatus, allowRawExcerpts = false) {
+  if (!rawCheckStatus || typeof rawCheckStatus !== "object") {
+    return createEmptyCheckStatus();
+  }
+  const latestCheck = sanitizeCheckRecord(rawCheckStatus.latestCheck, allowRawExcerpts);
+  const latestRealFailure = sanitizeCheckRecord(rawCheckStatus.latestRealFailure, allowRawExcerpts);
+  const unresolvedFailures = Array.isArray(rawCheckStatus.unresolvedFailures)
+    ? rawCheckStatus.unresolvedFailures.map((r) => sanitizeCheckRecord(r, allowRawExcerpts)).filter(Boolean)
+    : [];
+  const checksByKind = {};
+  if (rawCheckStatus.checksByKind && typeof rawCheckStatus.checksByKind === "object") {
+    for (const [k, v] of Object.entries(rawCheckStatus.checksByKind)) {
+      const cleaned = sanitizeCheckRecord(v, allowRawExcerpts);
+      if (cleaned) checksByKind[k] = cleaned;
+    }
+  }
+  const history = Array.isArray(rawCheckStatus.history)
+    ? rawCheckStatus.history.slice(-20).map((r) => sanitizeCheckRecord(r, allowRawExcerpts)).filter(Boolean)
+    : [];
+  return {
+    latestCheck,
+    latestRealFailure,
+    unresolvedFailures,
+    checksByKind,
+    history,
+    hasConfirmedResult: Boolean(rawCheckStatus.hasConfirmedResult && latestCheck)
   };
 }
 
@@ -923,6 +1049,7 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
   const globalTtlKeepaliveMaxCount = store.getGlobalTtlKeepaliveMaxCount();
   const fallbackTtlKeepaliveMaxCount = store.getFallbackNonZeroKeepaliveMaxCount();
   const globalTtlKeepaliveMinContextPct = store.getGlobalTtlKeepaliveMinContextPct();
+  const globalTtlKeepaliveIntervalSec = store.getGlobalTtlKeepaliveIntervalSec();
   const deliveryLatencyMs = store.getTtlKeepaliveDeliveryMs();
   const isSpecificConvForKa = Boolean(
     convId && convId !== "default" && convId !== "all" && convId !== "app"
@@ -941,6 +1068,19 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
     !isExplicitSubagentForKa && kaConvId && store.hasCustomTtlKeepaliveOverride(kaConvId)
   );
   const defaultWindowTokens = resolveModelProfile(null).windowTokens;
+  const convIntervalSec = isExplicitSubagentForKa
+    ? globalTtlKeepaliveIntervalSec
+    : store.getTtlKeepaliveIntervalSec(kaConvId || null);
+  const minRemainRaw = cfg.ttlKeepaliveMinRemainSec;
+  const minRemainSec =
+    minRemainRaw !== undefined && minRemainRaw !== null && Number.isFinite(Number(minRemainRaw))
+      ? Math.min(120, Math.max(0, Math.floor(Number(minRemainRaw))))
+      : 15;
+  const leadSec = Math.min(180, Math.max(10, Math.floor(Number(cfg.ttlKeepaliveLeadSec) || 60)));
+  const deliveryCompSec = deliveryLatencyMs > 0 ? Math.min(20, Math.ceil(deliveryLatencyMs / 1000)) : 0;
+  const defaultProfileTtl = resolveModelProfile(null).ttlSec;
+  const initEffLead = Math.min(leadSec, Math.max(5, Math.floor(defaultProfileTtl * 0.5)));
+  const initTriggerLead = Math.min(Math.max(5, Math.floor(defaultProfileTtl * 0.75)), initEffLead + deliveryCompSec);
   const ttlKeepalive = {
     conversationId: kaConvId,
     enabled: isExplicitSubagentForKa ? false : store.isTtlKeepaliveEnabled(kaConvId || null),
@@ -949,6 +1089,9 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
     maxCount: store.getTtlKeepaliveMaxCount(kaConvId || null),
     globalMaxCount: globalTtlKeepaliveMaxCount,
     fallbackMaxCount: fallbackTtlKeepaliveMaxCount,
+    intervalSec: convIntervalSec,
+    globalIntervalSec: globalTtlKeepaliveIntervalSec,
+    intervalMode: convIntervalSec > 0 ? "fixed" : "auto",
     minContextPct: globalTtlKeepaliveMinContextPct,
     minContextTokens: initialCustomOverride
       ? 0
@@ -958,9 +1101,90 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
     usedCount: kaState.usedCount,
     coldMissTripped: Boolean(kaState.coldMissTripped),
     deliveryLatencyMs,
-    leadSec: Math.min(180, Math.max(10, Math.floor(Number(cfg.ttlKeepaliveLeadSec) || 60))),
+    leadSec,
+    minRemainSec,
+    effectiveMinRemainSec: computeEffectiveKeepaliveMinRemainSec(minRemainSec, deliveryCompSec, initTriggerLead),
+    cacheOriginTs: 0,
+    effectiveTtlSec: defaultProfileTtl,
+    estimatedExpireTs: 0,
+    remainingSec: null,
+    narrowMarginSkipped: false,
+    narrowMarginRemSec: null,
+    shortCliffSkip: null,
+    inFlight: false,
+    pendingAck: Boolean(!isExplicitSubagentForKa && isKeepalivePendingAckActive(kaState)),
+    hasLease: false,
+    leasePhase: "",
+    leaseSubphase: "",
+    leaseStopReason: "",
+    narrowSkippedCount: 0,
+    manualKeepaliveCount: 0,
     lastSentTs: kaState.lastSentTs || 0,
     lastError: kaState.lastError || ""
+  };
+  const mergeWatchdogKeepaliveTelemetry = (baseKa) => {
+    try {
+      const wdMon = getWatchdogMonitor();
+      const targetId = baseKa?.conversationId || "";
+      const wdStatus = wdMon.getStatus({
+        conversationId: targetId,
+        scope,
+        refresh: false,
+        includeRichRescue: false
+      });
+      const wdKa = wdStatus?.ttlKeepalive || null;
+      const wdStats = wdStatus?.stats || null;
+      const narrowSkippedCount = Number(wdStats?.ttlKeepaliveNarrowSkippedCount || 0);
+      const manualKeepaliveCount = Number(wdStats?.manualKeepaliveCount || 0);
+      if (baseKa?.isSubagent) {
+        return {
+          ...baseKa,
+          supported: false,
+          inFlight: false,
+          pendingAck: false,
+          narrowMarginSkipped: false,
+          narrowMarginRemSec: null,
+          shortCliffSkip: null,
+          hasLease: false,
+          cacheOriginTs: 0,
+          estimatedExpireTs: 0,
+          remainingSec: null,
+          narrowSkippedCount,
+          manualKeepaliveCount
+        };
+      }
+      if (wdKa && wdKa.conversationId === targetId) {
+        return {
+          ...baseKa,
+          supported: Boolean(wdKa.supported),
+          minRemainSec: wdKa.minRemainSec,
+          effectiveMinRemainSec: wdKa.effectiveMinRemainSec,
+          cacheOriginTs: wdKa.cacheOriginTs,
+          effectiveTtlSec: wdKa.effectiveTtlSec,
+          estimatedExpireTs: wdKa.estimatedExpireTs,
+          remainingSec: wdKa.remainingSec,
+          narrowMarginSkipped: Boolean(wdKa.narrowMarginSkipped),
+          narrowMarginRemSec: wdKa.narrowMarginRemSec ?? null,
+          shortCliffSkip: wdKa.shortCliffSkip ?? null,
+          inFlight: Boolean(wdKa.inFlight),
+          pendingAck: Boolean(wdKa.pendingAck),
+          hasLease: Boolean(wdKa.hasLease),
+          leasePhase: wdKa.leasePhase || "",
+          leaseSubphase: wdKa.leaseSubphase || "",
+          leaseStopReason: wdKa.leaseStopReason || "",
+          narrowSkippedCount,
+          manualKeepaliveCount
+        };
+      }
+      return {
+        ...baseKa,
+        supported: typeof wdMon.keepaliveSendFn === "function" && !baseKa?.isSubagent,
+        narrowSkippedCount,
+        manualKeepaliveCount
+      };
+    } catch {
+      return baseKa;
+    }
   };
   const rawTtl = data.ttl !== undefined && data.ttl !== "" ? data.ttl : cfg.cacheTtlSec;
   const explicitTtlSec = parseOptionalPositiveNumber(rawTtl);
@@ -986,7 +1210,26 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
     if (now - cachedLatestScan.ts < LATEST_SCAN_TTL_MS && cachedLatestScan.path && fs.existsSync(cachedLatestScan.path)) {
       transcriptPath = cachedLatestScan.path;
     } else {
-      transcriptPath = findTranscriptForConversation(null);
+      // Fast path: check recent non-subagent leases in store before scanning brain/
+      let leaseBestPath = null;
+      let leaseBestMtime = 0;
+      try {
+        const recentLeases = listWatchdogLeases(store)
+          .filter((l) => l && !l.isSubagent && typeof l.transcriptPath === "string" && l.transcriptPath.trim())
+          .sort((a, b) => Number(b.updatedTs || 0) - Number(a.updatedTs || 0))
+          .slice(0, 12);
+        for (const l of recentLeases) {
+          if (isUncPath(l.transcriptPath)) continue;
+          try {
+            const st = fs.statSync(l.transcriptPath);
+            if (st.isFile() && st.mtimeMs > leaseBestMtime) {
+              leaseBestMtime = st.mtimeMs;
+              leaseBestPath = l.transcriptPath;
+            }
+          } catch {}
+        }
+      } catch {}
+      transcriptPath = leaseBestPath || findTranscriptForConversation(null);
       cachedLatestScan = { ts: now, path: transcriptPath };
     }
   }
@@ -997,13 +1240,13 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
     const ttlSource = explicitTtlSec !== undefined ? "explicit" : "profile";
     const effTtl = explicitTtlSec ?? defProfile.ttlSec;
     const conversationActive = isSpecificConv ? isSidecarConversationActive(convId, store) : false;
-    const noTxKeepalive = {
+    const noTxKeepalive = mergeWatchdogKeepaliveTelemetry({
       ...ttlKeepalive,
       windowTokens: effectiveWindow,
       minContextTokens: ttlKeepalive.isCustomOverride
         ? 0
         : Math.round((effectiveWindow * globalTtlKeepaliveMinContextPct) / 100)
-    };
+    });
     return {
       ok: true,
       transcriptFound: false,
@@ -1015,6 +1258,7 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
       globalTtlKeepaliveMaxCount,
       fallbackTtlKeepaliveMaxCount,
       globalTtlKeepaliveMinContextPct,
+      globalTtlKeepaliveIntervalSec,
       ttlKeepalive: noTxKeepalive,
       cacheTtlSec: effTtl,
       ttlSource,
@@ -1068,6 +1312,7 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
         prefix_drift: 0
       },
       driftBreakdown: createEmptyDriftBreakdown(),
+      shortGapColdSummary: createEmptyShortGapColdSummary(),
       wastedTokensTotal: 0,
       duplicateReadCount: 0,
       loopWatch: {
@@ -1080,6 +1325,7 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
         oscillatingFiles: [],
         reason: null
       },
+      checkStatus: createEmptyCheckStatus(),
       contextComposition: createEmptyContextComposition(),
       subagentBreakdown: createEmptySubagentBreakdown(),
       recentTurns: [],
@@ -1114,6 +1360,7 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
       if (fallbackPrimaryConvId) {
         const resolvedKa = store.getTtlKeepaliveState(fallbackPrimaryConvId);
         const resolvedCustom = store.hasCustomTtlKeepaliveOverride(fallbackPrimaryConvId);
+        const resolvedInterval = store.getTtlKeepaliveIntervalSec(fallbackPrimaryConvId);
         effectiveTtlKeepalive = {
           ...ttlKeepalive,
           conversationId: fallbackPrimaryConvId,
@@ -1121,6 +1368,8 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
           supported: true,
           isSubagent: false,
           maxCount: store.getTtlKeepaliveMaxCount(fallbackPrimaryConvId),
+          intervalSec: resolvedInterval,
+          intervalMode: resolvedInterval > 0 ? "fixed" : "auto",
           isCustomOverride: resolvedCustom,
           usedCount: resolvedKa.usedCount,
           coldMissTripped: Boolean(resolvedKa.coldMissTripped),
@@ -1129,9 +1378,52 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
         };
       }
     }
+    const resolveObsWorkspaceCwd = () => {
+      if (resolvedObsConvId && isSafeConversationId(resolvedObsConvId)) {
+        try {
+          const leaseCwd = readWatchdogLease(store, resolvedObsConvId)?.cwd;
+          if (leaseCwd && typeof leaseCwd === "string" && leaseCwd.trim()) {
+            return leaseCwd.trim();
+          }
+        } catch {}
+        try {
+          const rootOwner =
+            typeof store.resolveRootSessionId === "function"
+              ? store.resolveRootSessionId(resolvedObsConvId)
+              : resolvedObsConvId;
+          const candidateSids =
+            rootOwner && rootOwner !== resolvedObsConvId ? [resolvedObsConvId, rootOwner] : [resolvedObsConvId];
+          for (const sid of candidateSids) {
+            const cp = typeof store.getSessionCheckpoint === "function" ? store.getSessionCheckpoint(sid) : null;
+            if (cp && typeof cp.worktree === "string" && cp.worktree.trim()) {
+              return cp.worktree.trim();
+            }
+          }
+          const knownRoots = collectKnownWorktrees(store, rootOwner || resolvedObsConvId);
+          if (knownRoots.length > 0) return knownRoots[0];
+        } catch {}
+        try {
+          const summary = lookupConversationSummary(resolvedObsConvId, {
+            transcriptPath,
+            allowDefaultDb: isDefaultRuntimeStoreDb(store)
+          });
+          if (summary?.cwd && typeof summary.cwd === "string" && summary.cwd.trim()) {
+            return summary.cwd.trim();
+          }
+        } catch {}
+      }
+      if (typeof data.cwd === "string" && data.cwd.trim()) {
+        const rawCwd = data.cwd.trim();
+        if (!rawCwd.includes("\0") && !isUncPath(rawCwd) && path.isAbsolute(rawCwd) && !isUnsafeBroadRoot(rawCwd)) {
+          return path.resolve(rawCwd);
+        }
+      }
+      return "";
+    };
+    const obsWorkspaceCwd = resolveObsWorkspaceCwd();
     const historicalTtlByProfile = store.getAllModelTtlCalibrations();
     const calStamp = formatCalibrationCacheStamp(historicalTtlByProfile);
-    const baseKeyPrefix = `${transcriptPath}:${explicitTtlSec ?? "auto"}:${envWindowTokens ?? ""}:${envWarnTokens ?? ""}:${envCritTokens ?? ""}`;
+    const baseKeyPrefix = `${transcriptPath}:${explicitTtlSec ?? "auto"}:${envWindowTokens ?? ""}:${envWarnTokens ?? ""}:${envCritTokens ?? ""}:${obsWorkspaceCwd}`;
     const cacheKey = `${baseKeyPrefix}:${calStamp}`;
     const cached = parsedDiagCache.get(cacheKey);
     let diag;
@@ -1162,6 +1454,7 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
         historicalTtlByProfile,
         conversationId: obsConvId
       };
+      if (obsWorkspaceCwd) diagOpts.workspaceCwd = obsWorkspaceCwd;
       if (explicitTtlSec !== undefined) diagOpts.ttlSec = explicitTtlSec;
       if (envWindowTokens !== undefined) diagOpts.windowTokens = envWindowTokens;
       if (envWarnTokens !== undefined) diagOpts.warnTokens = envWarnTokens;
@@ -1193,21 +1486,43 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
       kaTargetForDiag === resolvedObsConvId
     ) {
       const liveKa = store.getTtlKeepaliveState(kaTargetForDiag);
-      if (
-        liveKa.usedCount >= 1 &&
-        !liveKa.pendingAck &&
-        !liveKa.inKeepaliveTurn &&
-        (liveKa.lastColdCheckUsed || 0) < liveKa.usedCount
-      ) {
+      if (hasPendingKeepaliveColdCheck(liveKa)) {
         const tailToCheck = parsedSteps || readWatchdogTranscriptTail(transcriptPath, 32768).steps;
         const info = inspectLatestTurnInSteps(tailToCheck);
-        if (isKeepaliveTurnFlushedForRound(info, liveKa)) {
-          const nextColdTripped = Boolean(liveKa.coldMissTripped || info.cacheReadTokens === 0);
-          store.setTtlKeepaliveState(kaTargetForDiag, {
-            coldMissTripped: nextColdTripped,
-            lastColdCheckUsed: liveKa.usedCount,
-            updatedTs: Date.now()
-          });
+        if (isKeepaliveTurnFlushedForRound(info, liveKa) && info.cacheReadReported === true) {
+          const expectedDispatchId = liveKa.lastDispatchId || "";
+          const expectedDispatchMode = liveKa.lastDispatchMode || "";
+          const expectedPendingId = liveKa.pendingColdCheckId || "";
+          const expectedLastSentTs = liveKa.lastSentTs || 0;
+          const expectedUsed = liveKa.usedCount || 0;
+          const applyLayer2 = () => {
+            const curKa = store.getTtlKeepaliveState(kaTargetForDiag);
+            if (
+              curKa.lastDispatchId !== expectedDispatchId ||
+              curKa.lastDispatchMode !== expectedDispatchMode ||
+              curKa.pendingColdCheckId !== expectedPendingId ||
+              curKa.lastSentTs !== expectedLastSentTs ||
+              curKa.usedCount !== expectedUsed ||
+              curKa.pendingAck ||
+              curKa.inKeepaliveTurn
+            ) {
+              return Boolean(curKa.coldMissTripped);
+            }
+            const nextColdTripped = Boolean(curKa.coldMissTripped || info.cacheReadTokens === 0);
+            const checkedId = expectedPendingId || expectedDispatchId;
+            store.setTtlKeepaliveState(kaTargetForDiag, {
+              coldMissTripped: nextColdTripped,
+              pendingColdCheckId: "",
+              ...(checkedId ? { lastColdCheckedId: checkedId } : {}),
+              lastColdCheckUsed: Math.max(curKa.usedCount || 0, curKa.lastColdCheckUsed || 0),
+              updatedTs: Date.now()
+            });
+            return nextColdTripped;
+          };
+          const nextColdTripped =
+            typeof store._withWriteTx === "function"
+              ? (store.open?.(), store._withWriteTx(applyLayer2))
+              : applyLayer2();
           effectiveTtlKeepalive = { ...effectiveTtlKeepalive, coldMissTripped: nextColdTripped };
         }
       }
@@ -1247,13 +1562,13 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
       Number(diag?.modelProfile?.windowTokens) > 0
         ? Math.floor(Number(diag.modelProfile.windowTokens))
         : defaultWindowTokens;
-    effectiveTtlKeepalive = {
+    effectiveTtlKeepalive = mergeWatchdogKeepaliveTelemetry({
       ...effectiveTtlKeepalive,
       windowTokens: resolvedWinTokens,
       minContextTokens: effectiveTtlKeepalive.isCustomOverride
         ? 0
         : Math.round((resolvedWinTokens * globalTtlKeepaliveMinContextPct) / 100)
-    };
+    });
 
     const activeTargetConvId = resolvedObsConvId || (isSpecificConv ? convId : "");
     const conversationActive = isSidecarConversationActive(activeTargetConvId, store);
@@ -1264,6 +1579,16 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
     ) {
       diag = { ...diag, compactAdvice: "none" };
     }
+    const allowCheckExcerpts = Boolean(
+      scope === "conversation" &&
+        !unboundHostTab &&
+        data?.conversationConfirmed !== false &&
+        isSpecificConv
+    );
+    const scopedCheckStatus =
+      scope === "conversation"
+        ? sanitizeCheckStatusForScope(diag.checkStatus, allowCheckExcerpts)
+        : createEmptyCheckStatus();
     return {
       ok: true,
       transcriptFound: true,
@@ -1275,9 +1600,12 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
       globalTtlKeepaliveMaxCount,
       fallbackTtlKeepaliveMaxCount,
       globalTtlKeepaliveMinContextPct,
+      globalTtlKeepaliveIntervalSec,
       ttlKeepalive: effectiveTtlKeepalive,
       ...diag,
+      checkStatus: scopedCheckStatus,
       driftBreakdown: diag.driftBreakdown ?? createEmptyDriftBreakdown(),
+      shortGapColdSummary: diag.shortGapColdSummary ?? createEmptyShortGapColdSummary(),
       contextComposition: diag.contextComposition ?? createEmptyContextComposition(),
       subagentBreakdown: diag.subagentBreakdown ?? createEmptySubagentBreakdown(),
       serverNowMs: diag.serverNowMs ?? Date.now()
@@ -1287,7 +1615,9 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
       ok: false,
       transcriptFound: false,
       serverNowMs: Date.now(),
+      checkStatus: createEmptyCheckStatus(),
       driftBreakdown: createEmptyDriftBreakdown(),
+      shortGapColdSummary: createEmptyShortGapColdSummary(),
       recentBusts: [],
       contextComposition: createEmptyContextComposition(),
       subagentBreakdown: createEmptySubagentBreakdown(),
@@ -1575,6 +1905,9 @@ function buildStructuredVerificationSummary(slot) {
     Number.isFinite(Number(slot.exitCode))
       ? Number(slot.exitCode)
       : null;
+  if (slot.outcome === "timeout" || slot.timedOut === true) {
+    return "timed out";
+  }
   if (slot.ok) {
     return exitNum !== null ? `passed (exit ${exitNum})` : "passed";
   }
@@ -1585,6 +1918,17 @@ function stripResumeFailureExcerpts(resumeRes) {
   if (!resumeRes || typeof resumeRes !== "object") return resumeRes;
   const cp = resumeRes.sessionCheckpoint;
   if (!cp || typeof cp !== "object") return resumeRes;
+  const stripFailureEntry = (entry) => {
+    if (!entry || typeof entry !== "object") return entry;
+    const copy = { ...entry };
+    delete copy.failureExcerpt;
+    delete copy.firstErrorLine;
+    delete copy.excerpt;
+    delete copy.stderr;
+    delete copy.error;
+    copy.summary = buildStructuredVerificationSummary({ ...copy, ok: false });
+    return copy;
+  };
   const stripSlot = (slot) => {
     if (!slot || typeof slot !== "object") return slot;
     const copy = { ...slot };
@@ -1593,6 +1937,12 @@ function stripResumeFailureExcerpts(resumeRes) {
     delete copy.excerpt;
     delete copy.stderr;
     delete copy.error;
+    if (copy.previousFailure && typeof copy.previousFailure === "object") {
+      copy.previousFailure = stripFailureEntry(copy.previousFailure);
+    }
+    if (Array.isArray(copy.unresolvedFailures)) {
+      copy.unresolvedFailures = copy.unresolvedFailures.map(stripFailureEntry);
+    }
     copy.summary = buildStructuredVerificationSummary(copy);
     return copy;
   };
@@ -1645,7 +1995,138 @@ function getSourceChunksPayload(data = {}) {
   return { ok: true, sourceId, chunks: store.getSourceChunks(sourceId) };
 }
 
-function getHandoffPayload(data = {}, defaultConvId = "default") {
+const SAFETY_AUDIT_CACHE_TTL_MS = 15_000;
+const SAFETY_DESKTOP_NOTIFY_COOLDOWN_MS = 15 * 60 * 1000;
+const SAFETY_DESKTOP_NOTIFY_META_KEY = "safety_desktop_notify";
+const SAFETY_DESKTOP_NOTIFY_LAST_TS_KEY = "safety_desktop_notify_last_ts";
+let cachedSafetyAudit = { ts: 0, report: null };
+let lastSafetyDesktopNotifyMs = 0;
+
+export function resetSidecarSafetyAuditCache() {
+  cachedSafetyAudit = { ts: 0, report: null };
+  lastSafetyDesktopNotifyMs = 0;
+  resetSafetyAuditCache();
+}
+
+function getSafetyDesktopNotifyInfo(store, options = {}) {
+  const snap = getConfigSnapshot(options.env ? { env: options.env } : {});
+  if (snap.sources.safetyDesktopNotify === "env") {
+    return { enabled: Boolean(snap.values.safetyDesktopNotify), source: "env" };
+  }
+  try {
+    const raw = store && typeof store.getMeta === "function" ? store.getMeta(SAFETY_DESKTOP_NOTIFY_META_KEY, "") : "";
+    if (raw === "1" || raw === "true") return { enabled: true, source: "sqlite" };
+    if (raw === "0" || raw === "false") return { enabled: false, source: "sqlite" };
+  } catch {}
+  if (snap.sources.safetyDesktopNotify === "config") {
+    return { enabled: Boolean(snap.values.safetyDesktopNotify), source: "config" };
+  }
+  return { enabled: Boolean(snap.values.safetyDesktopNotify), source: "default" };
+}
+
+function setSafetyDesktopNotifyEnabled(store, enabled) {
+  try {
+    if (store && typeof store.setMeta === "function") {
+      store.setMeta(SAFETY_DESKTOP_NOTIFY_META_KEY, enabled ? "1" : "0");
+    }
+  } catch {}
+  return getSafetyDesktopNotifyInfo(store);
+}
+
+function maybeEmitSafetyDesktopAlert(report, store, options = {}) {
+  if (!report || typeof report !== "object" || options.disableDesktopNotify === true) return false;
+  const info = getSafetyDesktopNotifyInfo(store, options);
+  if (!info.enabled) return false;
+
+  const status = String(report.status || "");
+  const w = report.window || {};
+  const recent5m = Number(w.recentHeavyBurst5m || 0);
+  const cfg = getEffectiveConfig(options.env ? { env: options.env } : {});
+  const burstThreshold = Math.max(2, Number(cfg.safetyHeavyBurstCount || 3));
+  const isActiveUrgent =
+    status === "429_avalanche" ||
+    (status === "heavy_burst_or_sticky" && recent5m >= burstThreshold);
+  if (!isActiveUrgent) return false;
+
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const cooldownMs = Number.isFinite(options.cooldownMs) ? options.cooldownMs : SAFETY_DESKTOP_NOTIFY_COOLDOWN_MS;
+  let lastTs = lastSafetyDesktopNotifyMs;
+  try {
+    const rawTs = store && typeof store.getMeta === "function" ? store.getMeta(SAFETY_DESKTOP_NOTIFY_LAST_TS_KEY, "") : "";
+    const parsedTs = Number(rawTs);
+    if (Number.isFinite(parsedTs) && parsedTs > lastTs) lastTs = parsedTs;
+  } catch {}
+  if (lastTs > 0 && nowMs - lastTs < cooldownMs) return false;
+
+  let uiLang = cfg.uiLang === "zh" ? "zh" : "en";
+  try {
+    const storedLang = store && typeof store.getMeta === "function" ? store.getMeta("ui_lang", "") : "";
+    if (storedLang === "zh" || storedLang === "en") uiLang = storedLang;
+  } catch {}
+
+  const title = uiLang === "zh" ? "agy-dart 省额提醒：后台安检正在偷烧额度" : "agy-dart Quota Alert: Background Safety Burning";
+  const body =
+    status === "429_avalanche"
+      ? uiLang === "zh"
+        ? `后台安检触发 429 限流，正用大模型硬审（近 ${report.windowHours || 5}h 共 ${Number(w.heavyReviewCount || 0)} 次）。请暂停并发并点面板「整理进度，换新对话」止血。`
+        : `Safety monitor hit HTTP 429 and escalated ${Number(w.heavyReviewCount || 0)} call(s) to heavy reviews. Pause parallel runs and switch to a fresh chat.`
+      : uiLang === "zh"
+        ? `近 5 分钟已触发 ${recent5m} 次大模型重审（近 ${report.windowHours || 5}h 共 ${Number(w.heavyReviewCount || 0)} 次）。建议立刻点面板「整理进度，换新对话」截断长记录省额。`
+        : `${recent5m} heavy safety review(s) fired in the last 5m (${Number(w.heavyReviewCount || 0)} in ${report.windowHours || 5}h). Open a fresh chat via Handoff to cut burn.`;
+
+  const notifyFn = typeof options.notifyFn === "function" ? options.notifyFn : sendDesktopNotification;
+  try {
+    notifyFn({ title, body });
+    lastSafetyDesktopNotifyMs = nowMs;
+    if (store && typeof store.setMeta === "function") {
+      store.setMeta(SAFETY_DESKTOP_NOTIFY_LAST_TS_KEY, String(nowMs));
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getSafetyAuditPayload(data = {}, safetyAuditOptions = null) {
+  const store = getRuntimeStore();
+  if (typeof data?.setDesktopNotify === "boolean") {
+    setSafetyDesktopNotifyEnabled(store, data.setDesktopNotify);
+  }
+  const forceRefresh = data?.forceRefresh === true;
+  const includeMarkdown = data?.includeMarkdown === true;
+  const now = Number.isFinite(safetyAuditOptions?.nowMs) ? safetyAuditOptions.nowMs : Date.now();
+  let report = cachedSafetyAudit.report;
+  const isCustomOpts = Boolean(safetyAuditOptions && Object.keys(safetyAuditOptions).length > 0);
+  let ranFreshScan = false;
+  if (forceRefresh || isCustomOpts || !report || now - cachedSafetyAudit.ts >= SAFETY_AUDIT_CACHE_TTL_MS) {
+    report = auditSafetyMonitor({
+      ...(safetyAuditOptions || {})
+    });
+    ranFreshScan = true;
+    if (!isCustomOpts) {
+      cachedSafetyAudit = { ts: now, report };
+    }
+  }
+  const desktopNotify = getSafetyDesktopNotifyInfo(store, safetyAuditOptions || {});
+  let desktopNotifiedNow = false;
+  if (ranFreshScan) {
+    desktopNotifiedNow = maybeEmitSafetyDesktopAlert(report, store, {
+      ...(safetyAuditOptions || {}),
+      nowMs: now
+    });
+  }
+  return {
+    ok: true,
+    ...report,
+    desktopNotify: {
+      ...desktopNotify,
+      notifiedNow: desktopNotifiedNow
+    },
+    ...(includeMarkdown ? { markdown: formatSafetyAuditMarkdown(report) } : {})
+  };
+}
+
+function getHandoffPayload(data = {}, defaultConvId = "default", safetyAuditOptions = null) {
   const store = getRuntimeStore();
   const appStartTime = getAppStartTime();
   const mode = data?.mode === "agent" ? "agent" : "full";
@@ -1746,6 +2227,26 @@ function getHandoffPayload(data = {}, defaultConvId = "default") {
     } catch {}
   }
 
+  let safetyContext = null;
+  if (data.includeSafety !== false) {
+    try {
+      let latestSafety = cachedSafetyAudit.report;
+      if (!latestSafety && data.includeSafety === true) {
+        latestSafety = getSafetyAuditPayload({}, safetyAuditOptions);
+      }
+      if (
+        latestSafety &&
+        (latestSafety.severity === "warn" ||
+          latestSafety.severity === "critical" ||
+          latestSafety.status === "429_avalanche" ||
+          latestSafety.status === "heavy_burst_or_sticky" ||
+          latestSafety.status === "approaching_quota")
+      ) {
+        safetyContext = latestSafety;
+      }
+    } catch {}
+  }
+
   const brief = buildHandoffBrief({
     store,
     mode,
@@ -1758,6 +2259,7 @@ function getHandoffPayload(data = {}, defaultConvId = "default") {
     maxBytes,
     sinceTs,
     stallContext,
+    safetyContext,
     brainRoots: Array.isArray(monitor?.brainRoots) ? monitor.brainRoots : []
   });
 
@@ -1775,6 +2277,7 @@ function getHandoffPayload(data = {}, defaultConvId = "default") {
     conversationId: responseConvId,
     sessionId: effectiveCheckpointSid,
     hasStallContext: Boolean(stallContext),
+    hasSafetyContext: Boolean(safetyContext),
     markdown: brief.markdown,
     summary: brief.summary,
     bytes: brief.bytes,
@@ -1823,79 +2326,6 @@ function getWatchdogPayload(data = {}, defaultConvId = "default") {
       : hasExplicitSessionOnly || hasExplicitReservedOrUnsafeConv
         ? ""
         : convId
-  };
-}
-
-function refreshLocalQuotaRollupSync(envRootsRaw, nowMs) {
-  if (_quotaLocalRollupCache && _quotaLocalRollupCache.envRootsRaw !== envRootsRaw) {
-    _quotaFileUsageCache.clear();
-  }
-  const localOpts = envRootsRaw
-    ? {
-        roots: envRootsRaw.split(path.delimiter).filter(Boolean),
-        includeDefaultRoots: false,
-        nowMs,
-        cache: _quotaFileUsageCache
-      }
-    : { nowMs, cache: _quotaFileUsageCache };
-  const local = collectLocalRollingUsage(localOpts);
-  _quotaLocalRollupCache = { ts: nowMs, envRootsRaw, payload: local };
-  return local;
-}
-
-export function getQuotaPayload(data = {}) {
-  const nowMs = Date.now();
-  const forceRefresh = Boolean(data?.forceRefresh);
-  const allowNonBlocking = Boolean(data?.allowNonBlocking);
-  const store = getRuntimeStore();
-  const rawSnap = readStatusLineQuotaSnapshot(store, { nowMs });
-  const official = projectQuotaSnapshot(rawSnap, { nowMs });
-
-  const envRootsRaw =
-    typeof process.env.AGY_DART_QUOTA_BRAIN_ROOTS === "string"
-      ? process.env.AGY_DART_QUOTA_BRAIN_ROOTS.trim()
-      : "";
-  const allowDefaultRoots = isDefaultRuntimeStoreDb(store);
-
-  let local;
-  if (!envRootsRaw && !allowDefaultRoots) {
-    // Isolated non-default DB without explicit brain roots (e.g., tests): never scan host ~/.gemini transcripts
-    local = collectLocalRollingUsage({ roots: [], includeDefaultRoots: false, nowMs });
-  } else {
-    const cacheFresh =
-      !forceRefresh &&
-      _quotaLocalRollupCache &&
-      _quotaLocalRollupCache.envRootsRaw === envRootsRaw &&
-      nowMs - _quotaLocalRollupCache.ts < QUOTA_LOCAL_CACHE_TTL_MS;
-
-    if (cacheFresh) {
-      local = _quotaLocalRollupCache.payload;
-    } else if (allowNonBlocking && !forceRefresh && !envRootsRaw) {
-      local =
-        _quotaLocalRollupCache && _quotaLocalRollupCache.envRootsRaw === envRootsRaw
-          ? _quotaLocalRollupCache.payload
-          : collectLocalRollingUsage({ roots: [], includeDefaultRoots: false, nowMs });
-      if (!_quotaRefreshScheduled) {
-        _quotaRefreshScheduled = true;
-        setImmediate(() => {
-          _quotaRefreshScheduled = false;
-          try {
-            if (_runtimeStore && isDefaultRuntimeStoreDb(_runtimeStore)) {
-              refreshLocalQuotaRollupSync(envRootsRaw, Date.now());
-            }
-          } catch {}
-        }).unref?.();
-      }
-    } else {
-      local = refreshLocalQuotaRollupSync(envRootsRaw, nowMs);
-    }
-  }
-
-  return {
-    ok: true,
-    official,
-    local,
-    setup: buildStatusLineSetupInfo(PLUGIN_ROOT)
   };
 }
 
@@ -1972,6 +2402,23 @@ function handleWatchdogActionMutation(data = {}, defaultConvId = "default") {
       status: getScopedStatus({ conversationId: statusTargetConv, scope, refresh: true, includeRichRescue: confirmed })
     };
   }
+  const parseStrictIntervalSec = (rawVal, { allowNull = false } = {}) => {
+    if (allowNull && rawVal === null) return { ok: true, value: null };
+    if (
+      rawVal === undefined ||
+      rawVal === null ||
+      typeof rawVal === "boolean" ||
+      typeof rawVal === "object" ||
+      (typeof rawVal === "string" && rawVal.trim() === "")
+    ) {
+      return { ok: false };
+    }
+    const parsed = Number(rawVal);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) return { ok: false };
+    if (parsed === 0) return { ok: true, value: 0 };
+    if (parsed >= 60 && parsed <= 3600) return { ok: true, value: parsed };
+    return { ok: false };
+  };
   if (action === "setGlobalTtlKeepalive") {
     const rawMax = data.maxCount;
     const invalidType =
@@ -1984,13 +2431,43 @@ function handleWatchdogActionMutation(data = {}, defaultConvId = "default") {
     if (!Number.isFinite(parsedMax) || !Number.isInteger(parsedMax) || parsedMax < 0 || parsedMax > 20) {
       return { ok: false, status: 400, error: "Invalid 'maxCount' value: expected integer between 0 and 20" };
     }
+    if (data.intervalSec !== undefined) {
+      const iv = parseStrictIntervalSec(data.intervalSec);
+      if (!iv.ok) {
+        return {
+          ok: false,
+          status: 400,
+          error: "Invalid 'intervalSec' value: expected 0 (auto) or integer between 60 and 3600"
+        };
+      }
+      store.setGlobalTtlKeepaliveIntervalSec(iv.value);
+    }
     store.setGlobalTtlKeepaliveMaxCount(parsedMax);
     const effectiveGlobal = store.getGlobalTtlKeepaliveMaxCount();
     const fallbackMax = store.getFallbackNonZeroKeepaliveMaxCount();
+    const effectiveInterval = store.getGlobalTtlKeepaliveIntervalSec();
     return {
       ok: true,
       globalTtlKeepaliveMaxCount: effectiveGlobal,
       fallbackTtlKeepaliveMaxCount: fallbackMax,
+      globalTtlKeepaliveIntervalSec: effectiveInterval,
+      status: getScopedStatus({ conversationId: statusTargetConv, scope, refresh: true, includeRichRescue: confirmed })
+    };
+  }
+  if (action === "setGlobalTtlKeepaliveInterval") {
+    const iv = parseStrictIntervalSec(data.intervalSec);
+    if (!iv.ok) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Invalid 'intervalSec' value: expected 0 (auto) or integer between 60 and 3600"
+      };
+    }
+    store.setGlobalTtlKeepaliveIntervalSec(iv.value);
+    const effectiveInterval = store.getGlobalTtlKeepaliveIntervalSec();
+    return {
+      ok: true,
+      globalTtlKeepaliveIntervalSec: effectiveInterval,
       status: getScopedStatus({ conversationId: statusTargetConv, scope, refresh: true, includeRichRescue: confirmed })
     };
   }
@@ -2064,12 +2541,25 @@ function handleWatchdogActionMutation(data = {}, defaultConvId = "default") {
         isCustomOverride: false,
         ttlKeepaliveEnabled: store.isTtlKeepaliveEnabled(kaConv),
         ttlKeepaliveMaxCount: store.getTtlKeepaliveMaxCount(kaConv),
+        ttlKeepaliveIntervalSec: store.getTtlKeepaliveIntervalSec(kaConv),
         status: getScopedStatus({ conversationId: kaConv, scope, refresh: true, includeRichRescue: kaRichAllowed })
       };
     }
 
     if (action === "setTtlKeepalive") {
       const wasEnabledBefore = store.isTtlKeepaliveEnabled(kaConv);
+      let validatedInterval = null;
+      if (data.intervalSec !== undefined) {
+        const iv = parseStrictIntervalSec(data.intervalSec, { allowNull: true });
+        if (!iv.ok) {
+          return {
+            ok: false,
+            status: 400,
+            error: "Invalid 'intervalSec' value: expected 0 (auto), integer between 60 and 3600, or null"
+          };
+        }
+        validatedInterval = iv;
+      }
       if (data.maxCount !== undefined) {
         const rawMax = data.maxCount;
         const invalidType =
@@ -2086,10 +2576,21 @@ function handleWatchdogActionMutation(data = {}, defaultConvId = "default") {
           store.setTtlKeepaliveEnabled(true, kaConv);
         }
       }
+      if (validatedInterval !== null) {
+        store.setTtlKeepaliveIntervalSec(validatedInterval.value, kaConv);
+        if (
+          data.enabled === undefined &&
+          !wasEnabledBefore &&
+          typeof validatedInterval.value === "number" &&
+          validatedInterval.value >= 60
+        ) {
+          store.setTtlKeepaliveEnabled(true, kaConv);
+        }
+      }
       if (data.enabled !== undefined) {
         const next = data.enabled === true || data.enabled === "true" || data.enabled === "1";
         store.setTtlKeepaliveEnabled(next, kaConv);
-      } else if (data.maxCount === undefined) {
+      } else if (data.maxCount === undefined && validatedInterval === null) {
         const cur = store.isTtlKeepaliveEnabled(kaConv);
         store.setTtlKeepaliveEnabled(!cur, kaConv);
       }
@@ -2102,6 +2603,7 @@ function handleWatchdogActionMutation(data = {}, defaultConvId = "default") {
         isCustomOverride: store.hasCustomTtlKeepaliveOverride(kaConv),
         ttlKeepaliveEnabled: store.isTtlKeepaliveEnabled(kaConv),
         ttlKeepaliveMaxCount: store.getTtlKeepaliveMaxCount(kaConv),
+        ttlKeepaliveIntervalSec: store.getTtlKeepaliveIntervalSec(kaConv),
         status: getScopedStatus({ conversationId: kaConv, scope, refresh: true, includeRichRescue: kaRichAllowed })
       };
     }
@@ -2111,6 +2613,54 @@ function handleWatchdogActionMutation(data = {}, defaultConvId = "default") {
       ok: true,
       conversationId: kaConv,
       status: getScopedStatus({ conversationId: kaConv, scope, refresh: true, includeRichRescue: kaRichAllowed })
+    };
+  }
+  if (action === "manualTtlKeepalive") {
+    const rawExplicitConv = typeof data.conversationId === "string" ? data.conversationId.trim() : "";
+    const lowerConv = rawExplicitConv.toLowerCase();
+    const isReservedOrUnbound =
+      !rawExplicitConv ||
+      lowerConv === "default" ||
+      lowerConv === "all" ||
+      lowerConv === "lifetime" ||
+      lowerConv === "app" ||
+      lowerConv === "__unbound__" ||
+      lowerConv === "unknown" ||
+      lowerConv === "none" ||
+      lowerConv === "null" ||
+      lowerConv === "undefined";
+    if (
+      unboundHostTab ||
+      scope !== "conversation" ||
+      data.conversationConfirmed === false ||
+      isReservedOrUnbound ||
+      /^-/.test(rawExplicitConv) ||
+      !isSafeConversationId(rawExplicitConv)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Invalid, unbound, or unconfirmed 'conversationId' for manualTtlKeepalive"
+      };
+    }
+    const uiLang = typeof store.getUiLang === "function" ? store.getUiLang() : "en";
+    const res = monitor.triggerManualKeepalive(rawExplicitConv, { uiLang });
+    if (res.ok === false) {
+      return {
+        ok: false,
+        status: res.status || 500,
+        error: res.error || "Failed to trigger manual keepalive"
+      };
+    }
+    const manualRichAllowed = Boolean(confirmed && rawExplicitConv === targetConv);
+    return {
+      ...res,
+      status: getScopedStatus({
+        conversationId: rawExplicitConv,
+        scope,
+        refresh: false,
+        includeRichRescue: manualRichAllowed
+      })
     };
   }
   if (action === "setUiLang") {
@@ -2166,60 +2716,11 @@ function handleWatchdogActionMutation(data = {}, defaultConvId = "default") {
     ok: false,
     status: 400,
     error:
-      "Invalid watchdog action: expected 'ack', 'snooze', 'clear', 'markIdle', 'setEnabled', 'setDesktopNotify', 'setTtlDesktopNotify', 'setTtlKeepalive', 'setGlobalTtlKeepalive', 'setTtlKeepaliveMinContextPct', 'resetTtlKeepalive', 'resetTtlKeepaliveOverride', 'setUiLang', 'focusConversation', 'ackJump', or 'tick'"
+      "Invalid watchdog action: expected 'ack', 'snooze', 'clear', 'markIdle', 'setEnabled', 'setDesktopNotify', 'setTtlDesktopNotify', 'setTtlKeepalive', 'manualTtlKeepalive', 'setGlobalTtlKeepalive', 'setTtlKeepaliveMinContextPct', 'resetTtlKeepalive', 'resetTtlKeepaliveOverride', 'setUiLang', 'focusConversation', 'ackJump', or 'tick'"
   };
 }
 
-export function isSameFilePath(a, b) {
-  if (!a || !b) return false;
-  const norm = (p) => {
-    const resolved = path.resolve(String(p));
-    let real = resolved;
-    try {
-      real = fs.realpathSync(resolved);
-    } catch {}
-    return process.platform === "win32" ? real.toLowerCase() : real;
-  };
-  return norm(a) === norm(b);
-}
-
-/**
- * Only allow SidecarApp mode when ANTIGRAVITY_SIDECAR_UI_TOKEN is explicitly non-empty
- * (sidecar_sdk fails open on authentication when its token is empty/missing).
- */
-export function shouldUseSidecarApp(env = process.env, hasSidecarApp = true) {
-  return Boolean(
-    hasSidecarApp &&
-      typeof env?.ANTIGRAVITY_LS_ADDRESS === "string" && env.ANTIGRAVITY_LS_ADDRESS.trim() &&
-      typeof env?.ANTIGRAVITY_CSRF_TOKEN === "string" && env.ANTIGRAVITY_CSRF_TOKEN.trim() &&
-      typeof env?.ANTIGRAVITY_SIDECAR_WEB_PORT === "string" && env.ANTIGRAVITY_SIDECAR_WEB_PORT.trim() &&
-      typeof env?.ANTIGRAVITY_SIDECAR_UI_TOKEN === "string" && env.ANTIGRAVITY_SIDECAR_UI_TOKEN.trim() &&
-      env?.SIDECAR_FORCE_HTTP !== "1"
-  );
-}
-
-/**
- * Resolve standalone HTTP port: prefer explicit PORT, then host-assigned
- * ANTIGRAVITY_SIDECAR_WEB_PORT (so fail-closed sidecar fallback doesn't collide on 8765),
- * and finally default to 8765.
- */
-export function resolveStandalonePort(env = process.env) {
-  for (const raw of [env?.PORT, env?.ANTIGRAVITY_SIDECAR_WEB_PORT]) {
-    if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 65535) {
-      return raw === 0 ? 0 : raw;
-    }
-    if (typeof raw === "string") {
-      const trimmed = raw.trim();
-      if (/^\d+$/.test(trimmed)) {
-        const parsed = Number(trimmed);
-        if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) {
-          return parsed;
-        }
-      }
-    }
-  }
-  return 8765;
-}
+export { isSameFilePath };
 
 const isDirectRun = Boolean(process.argv[1] && isSameFilePath(process.argv[1], __selfPath));
 
@@ -2240,7 +2741,7 @@ function parseStrictCutoffBytes(raw) {
   return null;
 }
 
-function handleCutoffMutation(data, defaultConvId = "default") {
+export function handleCutoffMutation(data, defaultConvId = "default") {
   const store = getRuntimeStore();
   const { scope, targetSid, convId } = resolveTargetSession(data, defaultConvId);
   const cutoffBytes = parseStrictCutoffBytes(data?.cutoff);
@@ -2248,14 +2749,36 @@ function handleCutoffMutation(data, defaultConvId = "default") {
     return { ok: false, status: 400, error: "Invalid 'cutoff' value: must be a non-negative integer or 'none'" };
   }
   const saved = store.setCutoff(cutoffBytes, targetSid);
+  const isGlobalTarget = !targetSid || targetSid === "all" || targetSid === "lifetime";
+  const readCutoffInfo = (sid) =>
+    typeof store.getCutoffInfo === "function"
+      ? store.getCutoffInfo(sid)
+      : { cutoffBytes: store.getCutoff(sid), source: "sqlite:user", savedCutoffBytes: null, overriddenBy: null };
+  const effectiveInfo = readCutoffInfo(isGlobalTarget ? null : targetSid);
+  const globalInfo = readCutoffInfo(null);
+  const appInfo = readCutoffInfo("app");
+  const convInfo = readCutoffInfo(convId);
+  const overriddenBy =
+    effectiveInfo.overriddenBy ||
+    (isGlobalTarget && (effectiveInfo.source === "env" || effectiveInfo.source === "config")
+      ? effectiveInfo.source
+      : null);
   return {
     ok: true,
     cutoffBytes: saved,
+    savedCutoffBytes: saved,
+    effectiveCutoffBytes: effectiveInfo.cutoffBytes,
+    effectiveSource: effectiveInfo.source,
+    overriddenBy,
     scope,
     sessionId: targetSid,
-    globalCutoffBytes: store.getCutoff(null),
-    appCutoffBytes: store.getCutoff("app"),
-    conversationCutoffBytes: store.getCutoff(convId)
+    globalCutoffBytes: globalInfo.cutoffBytes,
+    globalCutoffSource: globalInfo.source,
+    savedGlobalCutoffBytes: globalInfo.savedCutoffBytes ?? (isGlobalTarget ? saved : null),
+    appCutoffBytes: appInfo.cutoffBytes,
+    appCutoffSource: appInfo.source,
+    conversationCutoffBytes: convInfo.cutoffBytes,
+    conversationCutoffSource: convInfo.source
   };
 }
 
@@ -2362,6 +2885,12 @@ function handlePurgeMutation(data, defaultConvId = "default") {
 function handleMaintenanceMutation(data) {
   const store = getRuntimeStore();
   const action = data.action || "prune";
+  if (action === "vacuum_only") {
+    return store.maybeAutoVacuum({ force: true });
+  }
+  if (action === "auto_vacuum") {
+    return store.maybeAutoVacuum();
+  }
   const maxAgeDays = parseSafeMaxAgeDays(data.maxAgeDays, 14);
   const vacuum = action === "vacuum" || data.vacuum === true || data.vacuum === "true" || data.vacuum === "1";
   return store.pruneByTtl({ maxAgeDays, vacuum });
@@ -2403,15 +2932,22 @@ function handleStarPromptMutation(data) {
   return { ok: true, starPrompt: store.evaluateStarPrompt({ markTriggered: false }) };
 }
 
-function sendJson(res, status, payload, extraHeaders = {}) {
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "X-Content-Type-Options": "nosniff",
-    "Cache-Control": "no-store",
-    ...extraHeaders
-  });
-  res.end(JSON.stringify(payload));
-}
+const updateCoordinator = createUpdateCoordinator({
+  sidecarDirectory: __dirname,
+  getRuntimeStore,
+  getExistingRuntimeStore: () => _runtimeStore,
+  getPackageVersion,
+  invalidateVersionCache
+});
+
+export const {
+  isPluginUpdateBusy,
+  handleVersionCheck,
+  handlePluginUpdate,
+  handleAutoUpdateMutation,
+  runAutoUpdateCycle
+} = updateCoordinator;
+const { isAutoUpdateCheckEnabled, getDefaultVersionChecker, getDefaultPluginUpdater } = updateCoordinator;
 
 const READ_ENDPOINTS = new Set([
   "/api/stats",
@@ -2421,7 +2957,7 @@ const READ_ENDPOINTS = new Set([
   "/api/cache-diag",
   "/api/handoff",
   "/api/watchdog",
-  "/api/quota"
+  "/api/safety-audit"
 ]);
 
 const MUTATING_ENDPOINTS = new Set([
@@ -2434,13 +2970,19 @@ const MUTATING_ENDPOINTS = new Set([
   "/api/cli-filter",
   "/api/read-dedup",
   "/api/watchdog/action",
-  "/api/star-prompt"
+  "/api/star-prompt",
+  AUTO_UPDATE_ROUTE,
+  UPDATE_ROUTE
 ]);
 
 export function createStandaloneServer({
   csrfToken = crypto.randomBytes(24).toString("hex"),
   maxBodyBytes = MAX_REQUEST_BODY_BYTES,
-  watchdogOptions = null
+  watchdogOptions = null,
+  safetyAuditOptions = null,
+  versionChecker = null,
+  pluginUpdater = null,
+  onAutoInstallEnabled = null
 } = {}) {
   getRuntimeStore();
   const monitor = getWatchdogMonitor(watchdogOptions || {});
@@ -2463,10 +3005,11 @@ export function createStandaloneServer({
 
       const isHtmlEntry = req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html");
       const isPreloadStub = req.method === "GET" && url.pathname === "/preload.js";
+      const isUiAsset = req.method === "GET" && Object.prototype.hasOwnProperty.call(UI_STATIC_ASSETS, url.pathname);
       if (
         !isAllowedOriginHeader(req.headers.origin, req.headers.host) ||
         !isAllowedRefererHeader(req.headers.referer, req.headers.host) ||
-        isCrossSiteFetchHeader(req.headers["sec-fetch-site"], { allowSameSite: isHtmlEntry || isPreloadStub })
+        isCrossSiteFetchHeader(req.headers["sec-fetch-site"], { allowSameSite: isHtmlEntry || isPreloadStub || isUiAsset })
       ) {
         sendJson(res, 403, { error: "Cross-origin request blocked" });
         return;
@@ -2482,27 +3025,47 @@ export function createStandaloneServer({
         return;
       }
 
+      if (isUiAsset) {
+        const asset = getStaticUiAsset(url.pathname);
+        if (!asset) {
+          res.writeHead(404, { "X-Content-Type-Options": "nosniff" });
+          res.end("Not Found");
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": asset.contentType,
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "no-store"
+        });
+        res.end(asset.body);
+        return;
+      }
+
       if (isHtmlEntry) {
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "X-Content-Type-Options": "nosniff",
           "X-Frame-Options": "DENY",
-          "Content-Security-Policy": "frame-ancestors 'none'",
+          "Content-Security-Policy":
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
           "Cache-Control": "no-store"
         });
         res.end(getRenderedHtml(csrfToken));
         return;
       }
 
-      // 2. Enforce POST-only method semantics on /api/search and mutating endpoints first
+      // 2. Enforce POST-only method semantics on /api/search, /api/version and mutating endpoints first
       //    so cross-site <img> GET attacks explicitly return 405 Method Not Allowed (Allow: POST).
-      if ((url.pathname === "/api/search" || MUTATING_ENDPOINTS.has(url.pathname)) && req.method !== "POST") {
+      if (
+        (url.pathname === "/api/search" || url.pathname === VERSION_ROUTE || MUTATING_ENDPOINTS.has(url.pathname)) &&
+        req.method !== "POST"
+      ) {
         sendJson(
           res,
           405,
           {
             error:
-              url.pathname === "/api/search"
+              url.pathname === "/api/search" || url.pathname === VERSION_ROUTE
                 ? "Method Not Allowed: use POST with application/json"
                 : "Method Not Allowed: mutating endpoints require POST"
           },
@@ -2575,7 +3138,7 @@ export function createStandaloneServer({
           return;
         }
         if (url.pathname === "/api/handoff") {
-          for (const bf of ["fromSidecarHost", "conversationConfirmed"]) {
+          for (const bf of ["fromSidecarHost", "conversationConfirmed", "includeSafety"]) {
             const bCheck = validateOptionalBooleanField(data, bf);
             if (!bCheck.ok) {
               sendJson(res, 400, { error: bCheck.error });
@@ -2587,7 +3150,7 @@ export function createStandaloneServer({
             sendJson(res, 400, { error: modeCheck.error });
             return;
           }
-          sendJson(res, 200, getHandoffPayload({ ...data, mode: modeCheck.mode }));
+          sendJson(res, 200, getHandoffPayload({ ...data, mode: modeCheck.mode }, "default", safetyAuditOptions));
           return;
         }
         if (url.pathname === "/api/watchdog") {
@@ -2601,18 +3164,15 @@ export function createStandaloneServer({
           sendJson(res, 200, getWatchdogPayload(data));
           return;
         }
-        if (url.pathname === "/api/quota") {
-          if (req.method === "GET" && typeof data.forceRefresh === "string") {
-            const low = data.forceRefresh.trim().toLowerCase();
-            if (low === "true" || low === "1") data.forceRefresh = true;
-            else if (low === "false" || low === "0" || low === "") data.forceRefresh = false;
+        if (url.pathname === "/api/safety-audit") {
+          for (const bf of ["forceRefresh", "includeMarkdown", "setDesktopNotify"]) {
+            const bCheck = validateOptionalBooleanField(data, bf);
+            if (!bCheck.ok) {
+              sendJson(res, 400, { error: bCheck.error });
+              return;
+            }
           }
-          const bCheck = validateOptionalBooleanField(data, "forceRefresh");
-          if (!bCheck.ok) {
-            sendJson(res, 400, { error: bCheck.error });
-            return;
-          }
-          sendJson(res, 200, getQuotaPayload(data));
+          sendJson(res, 200, getSafetyAuditPayload(data, safetyAuditOptions));
           return;
         }
       }
@@ -2642,6 +3202,26 @@ export function createStandaloneServer({
         return;
       }
 
+      // 5b. POST-only /api/version (rate-limited remote GitHub release version check)
+      if (url.pathname === VERSION_ROUTE) {
+        if (!isJsonContentType(req.headers["content-type"])) {
+          sendJson(res, 415, { error: "Content-Type must be application/json" });
+          return;
+        }
+        const parsed = await readBoundedJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.status, { error: parsed.error });
+          return;
+        }
+        const verRes = await handleVersionCheck(parsed.data, versionChecker || getDefaultVersionChecker());
+        if (verRes.ok === false && verRes.status === 400) {
+          sendJson(res, 400, { error: verRes.error });
+        } else {
+          sendJson(res, 200, verRes);
+        }
+        return;
+      }
+
       // 6. Mutating endpoints: strictly POST + application/json + per-server CSRF token + <= 64 KB body
       if (MUTATING_ENDPOINTS.has(url.pathname)) {
         if (!isJsonContentType(req.headers["content-type"])) {
@@ -2661,7 +3241,8 @@ export function createStandaloneServer({
           "action",
           "category",
           "ext",
-          "jumpId"
+          "jumpId",
+          "version"
         ]);
         if (!mutFieldCheck.ok) {
           sendJson(res, 400, { error: mutFieldCheck.error });
@@ -2698,6 +3279,20 @@ export function createStandaloneServer({
           } else {
             sendJson(res, 200, spRes);
           }
+        } else if (url.pathname === AUTO_UPDATE_ROUTE) {
+          const auRes = handleAutoUpdateMutation(data, { onAutoInstallEnabled });
+          if (auRes.ok === false && auRes.status) {
+            sendJson(res, auRes.status, { error: auRes.error });
+          } else {
+            sendJson(res, 200, auRes);
+          }
+        } else if (url.pathname === UPDATE_ROUTE) {
+          const updRes = await handlePluginUpdate(data, pluginUpdater || getDefaultPluginUpdater());
+          if (updRes.ok === false && updRes.status === 400) {
+            sendJson(res, 400, { error: updRes.error });
+          } else {
+            sendJson(res, 200, updRes);
+          }
         }
         return;
       }
@@ -2716,6 +3311,59 @@ export function createStandaloneServer({
     closeRuntimeStore();
   });
   return srv;
+}
+
+export function createCleanShutdown({
+  isBusy = () => false,
+  onClose = async () => {},
+  exit = (code) => process.exit(code),
+  pollIntervalMs = 500,
+  maxWaitMs = 15_000,
+  setTimeoutFn = setTimeout,
+  now = Date.now
+} = {}) {
+  let shuttingDown = false;
+  let pendingPromise = null;
+  return function shutdownCleanly(code = 0) {
+    if (shuttingDown) return pendingPromise;
+    shuttingDown = true;
+    const deadlineMs = now() + maxWaitMs;
+    pendingPromise = (async () => {
+      while (true) {
+        let busy = false;
+        try {
+          busy = Boolean(isBusy());
+        } catch {
+          busy = false;
+        }
+        if (!busy || now() >= deadlineMs) break;
+        const waitMs = Math.max(1, Math.min(pollIntervalMs, deadlineMs - now()));
+        await new Promise((resolve) => {
+          const timer = setTimeoutFn(resolve, waitMs);
+          timer?.unref?.();
+        });
+      }
+      try {
+        await onClose();
+      } catch {}
+      exit(code);
+    })();
+    return pendingPromise;
+  };
+}
+
+export function maybeStartHostLivenessGuard({
+  env = process.env,
+  onHostGone,
+  createGuard = createHostLivenessGuard
+} = {}) {
+  if (env?.AGY_DART_DISABLE_LIVENESS_GUARD === "1") return null;
+  const guard = createGuard({
+    lsAddress: env?.ANTIGRAVITY_LS_ADDRESS,
+    onHostGone
+  });
+  guard.start();
+  return guard;
 }
 
 if (isDirectRun) {
@@ -2760,12 +3408,28 @@ if (isDirectRun) {
         : [];
     const watchedBackendFiles = [
       __selfPath,
+      path.resolve(__dirname, "../../plugin.json"),
+      path.resolve(__dirname, "host-liveness.mjs"),
+      path.resolve(__dirname, "http-helpers.mjs"),
+      path.resolve(__dirname, "http-security.mjs"),
+      path.resolve(__dirname, "update-coordinator.mjs"),
+      path.resolve(__dirname, "version-check.mjs"),
+      path.resolve(__dirname, "update-archive.mjs"),
+      path.resolve(__dirname, "version-update.mjs"),
       path.resolve(__dirname, "../../context/lib/handoff.js"),
+      path.resolve(__dirname, "../../context/lib/conversation-api.js"),
       path.resolve(__dirname, "../../context/lib/watchdog.js"),
+      path.resolve(__dirname, "../../context/lib/watchdog-notify.js"),
+      path.resolve(__dirname, "../../context/lib/watchdog-keepalive.js"),
       path.resolve(__dirname, "../../context/lib/watchdog-lease.js"),
+      path.resolve(__dirname, "../../context/lib/watchdog-lease-core.js"),
+      path.resolve(__dirname, "../../context/lib/watchdog-transcript.js"),
+      path.resolve(__dirname, "../../context/lib/watchdog-summaries.js"),
       path.resolve(__dirname, "../../context/lib/store.js"),
       path.resolve(__dirname, "../../context/lib/store/settings-maintenance.js"),
       path.resolve(__dirname, "../../context/lib/cache-analyzer.js"),
+      path.resolve(__dirname, "../../context/lib/cache/transcript-locator.js"),
+      path.resolve(__dirname, "../../context/lib/cache/usage-normalizer.js"),
       path.resolve(__dirname, "../../context/lib/config.js"),
       ...extraWatchFile
     ];
@@ -2787,15 +3451,23 @@ if (isDirectRun) {
     });
     monitor.start();
 
+    const updateMarkerPath = path.join(__dirname, "../..", UPDATE_MARKER_NAME);
+    let livenessGuard = null;
     let shuttingDown = false;
-    const shutdownCleanly = async (code = 0) => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      closeRuntimeStore();
-      try {
+    const runCleanShutdown = createCleanShutdown({
+      isBusy: () =>
+        isPluginUpdateBusy() ||
+        hasActiveUpdateMarker(updateMarkerPath) ||
+        Boolean(monitor?._keepaliveInFlight && monitor._keepaliveInFlight.size > 0),
+      onClose: async () => {
+        livenessGuard?.stop?.();
+        closeRuntimeStore();
         await app.close?.();
-      } catch {}
-      process.exit(code);
+      }
+    });
+    const shutdownCleanly = (code = 0) => {
+      shuttingDown = true;
+      return runCleanShutdown(code);
     };
     process.once("SIGTERM", () => {
       void shutdownCleanly(0);
@@ -2803,13 +3475,20 @@ if (isDirectRun) {
     process.once("SIGINT", () => {
       void shutdownCleanly(0);
     });
+    livenessGuard = maybeStartHostLivenessGuard({
+      env: process.env,
+      onHostGone: () => {
+        void shutdownCleanly(0);
+      }
+    });
 
     if (process.env.AGY_DART_DISABLE_SIDECAR_AUTORELOAD !== "1") {
       const bootMtimeSig = snapshotSidecarMtimes();
       const rawPoll = Number(process.env.AGY_DART_SIDECAR_RELOAD_POLL_MS);
-      const reloadPollMs = Number.isFinite(rawPoll) && rawPoll >= 150 ? Math.floor(rawPoll) : 3000;
+      const reloadPollMs = Number.isFinite(rawPoll) && rawPoll >= 150 ? Math.floor(rawPoll) : 10000;
       const reloadTimer = setInterval(() => {
-        if (shuttingDown) return;
+        if (shuttingDown || isPluginUpdateBusy()) return;
+        if (hasActiveUpdateMarker(path.join(__dirname, "../..", UPDATE_MARKER_NAME))) return;
         if (monitor._keepaliveInFlight && monitor._keepaliveInFlight.size > 0) return;
         const nextSig = snapshotSidecarMtimes();
         if (nextSig !== bootMtimeSig && !nextSig.split("|").includes("0")) {
@@ -2841,11 +3520,57 @@ if (isDirectRun) {
       }
       return html;
     });
+    registerSidecarUiAssets(app, SidecarResponse);
 
-    registerSidecarRoutes(app);
+    const scheduleUpdatedRestart = () => {
+      const scheduleExit = (waitedMs = 0) => {
+        if (shuttingDown) return;
+        if (monitor._keepaliveInFlight && monitor._keepaliveInFlight.size > 0 && waitedMs < 15_000) {
+          const waitTimer = setTimeout(() => scheduleExit(waitedMs + 250), 250);
+          waitTimer.unref?.();
+          return;
+        }
+        void shutdownCleanly(0);
+      };
+      const restartTimer = setTimeout(() => scheduleExit(0), 450);
+      restartTimer.unref?.();
+    };
+    const triggerBackgroundAutoUpdate = () =>
+      runAutoUpdateCycle({
+        store: getRuntimeStore(),
+        monitor,
+        onUpdated: scheduleUpdatedRestart
+      }).catch(() => {});
+
+    registerSidecarRoutes(app, {
+      onUpdated: scheduleUpdatedRestart,
+      onAutoInstallEnabled: triggerBackgroundAutoUpdate
+    });
 
     await app.run();
     console.log(`[agy-dart sidecar] registered and running`);
+
+    const startupCheckTimer = setTimeout(() => {
+      void triggerBackgroundAutoUpdate();
+    }, 1500);
+    startupCheckTimer.unref?.();
+
+    const periodicAutoCheckTimer = setInterval(() => {
+      void triggerBackgroundAutoUpdate();
+    }, 6 * 60 * 60_000);
+    periodicAutoCheckTimer.unref?.();
+
+    const runIdleAutoVacuum = () => {
+      if (shuttingDown || isPluginUpdateBusy()) return;
+      if (monitor._keepaliveInFlight && monitor._keepaliveInFlight.size > 0) return;
+      try {
+        getRuntimeStore().maybeAutoVacuum();
+      } catch {}
+    };
+    const startupVacuumTimer = setTimeout(runIdleAutoVacuum, 20_000);
+    startupVacuumTimer.unref?.();
+    const periodicVacuumTimer = setInterval(runIdleAutoVacuum, 12 * 60 * 60_000);
+    periodicVacuumTimer.unref?.();
   } else {
     const port = resolveStandalonePort(process.env);
     const server = createStandaloneServer({
@@ -2861,7 +3586,16 @@ if (isDirectRun) {
   }
 }
 
-export function registerSidecarRoutes(app) {
+export function registerSidecarRoutes(
+  app,
+  {
+    versionChecker = null,
+    pluginUpdater = null,
+    onUpdated = null,
+    onAutoInstallEnabled = null,
+    safetyAuditOptions = null
+  } = {}
+) {
   const makeBadRequest = (msg) => {
     const err = new Error(msg);
     err.statusCode = 400;
@@ -2880,6 +3614,10 @@ export function registerSidecarRoutes(app) {
     if (!data) return makeBadRequest("Request body must be a JSON object");
     const check = validateStringFields(data, ["scope", "conversationId", "sessionId"]);
     if (!check.ok) return makeBadRequest(check.error);
+    for (const bf of ["fromSidecarHost", "conversationConfirmed"]) {
+      const bCheck = validateOptionalBooleanField(data, bf);
+      if (!bCheck.ok) return makeBadRequest(bCheck.error);
+    }
     return getStatsPayload(data, app.config?.conversationId);
   }, "POST");
   app.api("/api/doctor", (rawData) => {
@@ -2909,7 +3647,7 @@ export function registerSidecarRoutes(app) {
   app.api("/api/cache-diag", (rawData) => {
     const data = normalizeSidecarBody(rawData);
     if (!data) return makeBadRequest("Request body must be a JSON object");
-    const check = validateStringFields(data, ["scope", "conversationId", "sessionId"]);
+    const check = validateStringFields(data, ["scope", "conversationId", "sessionId", "cwd"]);
     if (!check.ok) return makeBadRequest(check.error);
     if (data.fromSidecarHost !== undefined && typeof data.fromSidecarHost !== "boolean") {
       return makeBadRequest("Field 'fromSidecarHost' must be a boolean");
@@ -2921,13 +3659,13 @@ export function registerSidecarRoutes(app) {
     if (!data) return makeBadRequest("Request body must be a JSON object");
     const check = validateStringFields(data, ["scope", "conversationId", "stallConversationId", "sessionId", "cwd"]);
     if (!check.ok) return makeBadRequest(check.error);
-    for (const bf of ["fromSidecarHost", "conversationConfirmed"]) {
+    for (const bf of ["fromSidecarHost", "conversationConfirmed", "includeSafety"]) {
       const bCheck = validateOptionalBooleanField(data, bf);
       if (!bCheck.ok) return makeBadRequest(bCheck.error);
     }
     const modeCheck = validateHandoffMode(data.mode, { allowAgent: true });
     if (!modeCheck.ok) return makeBadRequest(modeCheck.error);
-    return getHandoffPayload({ ...data, mode: modeCheck.mode }, app.config?.conversationId);
+    return getHandoffPayload({ ...data, mode: modeCheck.mode }, app.config?.conversationId, safetyAuditOptions);
   }, "POST");
   app.api("/api/search", (rawData) => {
     const data = normalizeSidecarBody(rawData);
@@ -3005,6 +3743,15 @@ export function registerSidecarRoutes(app) {
     }
     return getWatchdogPayload(data, app.config?.conversationId);
   }, "POST");
+  app.api("/api/safety-audit", (rawData) => {
+    const data = normalizeSidecarBody(rawData);
+    if (!data) return makeBadRequest("Request body must be a JSON object");
+    for (const bf of ["forceRefresh", "includeMarkdown", "setDesktopNotify"]) {
+      const bCheck = validateOptionalBooleanField(data, bf);
+      if (!bCheck.ok) return makeBadRequest(bCheck.error);
+    }
+    return getSafetyAuditPayload(data, safetyAuditOptions);
+  }, "POST");
   app.api("/api/watchdog/action", (rawData) => {
     const data = normalizeSidecarBody(rawData);
     if (!data) return makeBadRequest("Request body must be a JSON object");
@@ -3021,11 +3768,25 @@ export function registerSidecarRoutes(app) {
     if (res.ok === false) return makeBadRequest(res.error);
     return res;
   }, "POST");
-  app.api("/api/quota", (rawData) => {
+  app.api(VERSION_ROUTE, async (rawData) => {
     const data = normalizeSidecarBody(rawData);
     if (!data) return makeBadRequest("Request body must be a JSON object");
-    const bCheck = validateOptionalBooleanField(data, "forceRefresh");
-    if (!bCheck.ok) return makeBadRequest(bCheck.error);
-    return getQuotaPayload(data);
+    const res = await handleVersionCheck(data, versionChecker || getDefaultVersionChecker());
+    if (res.ok === false && res.status === 400) return makeBadRequest(res.error);
+    return res;
+  }, "POST");
+  app.api(AUTO_UPDATE_ROUTE, (rawData) => {
+    const data = normalizeSidecarBody(rawData);
+    if (!data) return makeBadRequest("Request body must be a JSON object");
+    const res = handleAutoUpdateMutation(data, { onAutoInstallEnabled });
+    if (res.ok === false) return makeBadRequest(res.error);
+    return res;
+  }, "POST");
+  app.api(UPDATE_ROUTE, async (rawData) => {
+    const data = normalizeSidecarBody(rawData);
+    if (!data) return makeBadRequest("Request body must be a JSON object");
+    const res = await handlePluginUpdate(data, pluginUpdater || getDefaultPluginUpdater(), onUpdated);
+    if (res.ok === false && res.status === 400) return makeBadRequest(res.error);
+    return res;
   }, "POST");
 }

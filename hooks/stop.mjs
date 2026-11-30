@@ -12,75 +12,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { enableVersionedCompileCache } from "./compile-cache.mjs";
+import {
+  enableVersionedCompileCache,
+  isSameFilePath,
+  readStdin,
+  resolveDirectConversationId,
+  resolveSessionId
+} from "./compile-cache.mjs";
 import { getConfigSnapshot, getEffectiveConfig } from "../context/lib/config.js";
 
 const STOP_ALLOW_OUTPUT = '{"decision":"allow"}\n';
-
-function readStdin(timeoutMs = 1000) {
-  return new Promise((resolve) => {
-    let data = "";
-    let settled = false;
-    const onData = (chunk) => {
-      data += chunk;
-    };
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      process.stdin.off("data", onData);
-      process.stdin.off("end", done);
-      process.stdin.off("error", done);
-      try {
-        process.stdin.pause();
-        process.stdin.unref?.();
-      } catch {}
-      resolve(data);
-    };
-    const timer = setTimeout(done, timeoutMs);
-    timer.unref();
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", onData);
-    process.stdin.on("end", done);
-    process.stdin.on("error", done);
-  });
-}
-
-function resolveSessionId(payload = {}) {
-  return (
-    payload.rootConversationId ||
-    payload.root_conversation_id ||
-    payload.common?.rootConversationId ||
-    payload.common?.root_conversation_id ||
-    payload.parentConversationId ||
-    payload.parent_conversation_id ||
-    payload.common?.parentConversationId ||
-    payload.common?.parent_conversation_id ||
-    payload.conversationId ||
-    payload.conversation_id ||
-    payload.common?.conversationId ||
-    payload.common?.conversation_id ||
-    payload.sessionId ||
-    payload.session_id ||
-    process.env.ANTIGRAVITY_ROOT_CONVERSATION_ID ||
-    process.env.ANTIGRAVITY_PARENT_CONVERSATION_ID ||
-    process.env.ANTIGRAVITY_CONVERSATION_ID ||
-    "default"
-  );
-}
-
-function resolveDirectConversationId(payload = {}) {
-  return (
-    payload.conversationId ||
-    payload.conversation_id ||
-    payload.common?.conversationId ||
-    payload.common?.conversation_id ||
-    payload.sessionId ||
-    payload.session_id ||
-    process.env.ANTIGRAVITY_CONVERSATION_ID ||
-    "default"
-  );
-}
 
 export async function handleStopPayload(payload = {}, options = {}) {
   const safePayload = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
@@ -219,7 +160,7 @@ export async function handleStopPayload(payload = {}, options = {}) {
             Boolean(cfgSnap.values.ttlKeepalive) && Number(cfgSnap.values.ttlKeepaliveMaxCount ?? 1) >= 1;
         }
       }
-      if (!txPath && convKaState?.inKeepaliveTurn) {
+      if (!txPath && (convKaState?.inKeepaliveTurn || convKaState?.pendingAck)) {
         txPath = resolveCandidateTranscriptPath(directConvId, {
           summaryDbPath: safeOptions.summaryDbPath || "",
           allowDefaultDb: allowDefaultSummaryDb
@@ -229,7 +170,23 @@ export async function handleStopPayload(payload = {}, options = {}) {
     const watermarkNotifyActive =
       effectiveCfg.watermarkDesktopNotify === true ||
       (effectiveCfg.watermarkDesktopNotify === null && ttlNotifyActive);
-    if (!watchdogActive && !ttlNotifyActive && !ttlKeepaliveExplicit && !watermarkNotifyActive) {
+    const hasManualOrPendingKeepalive = Boolean(
+      convKaState &&
+        (convKaState.inKeepaliveTurn || convKaState.pendingAck || convKaState.pendingColdCheckId)
+    );
+    if (
+      !watchdogActive &&
+      !ttlNotifyActive &&
+      !ttlKeepaliveExplicit &&
+      !watermarkNotifyActive &&
+      !hasManualOrPendingKeepalive
+    ) {
+      if (typeof store.markSessionWorkspaceIdle === "function") {
+        try {
+          const stopTs = Number.isFinite(safeOptions.nowMs) ? Math.floor(safeOptions.nowMs) : Date.now();
+          store.markSessionWorkspaceIdle(directConvId, { nowMs: stopTs, source: "Stop" });
+        } catch {}
+      }
       if (!existing || existing.phase === WATCHDOG_PHASES.IDLE) {
         return { updated: false, reason: "disabled" };
       }
@@ -255,6 +212,69 @@ export async function handleStopPayload(payload = {}, options = {}) {
     let stopWindowTokens = 0;
     let stopModel = "";
     const nowStopMs = Number.isFinite(safeOptions.nowMs) ? Math.floor(safeOptions.nowMs) : Date.now();
+    const pendingCheckToken =
+      convKaState?.lastDispatchId ||
+      (convKaState?.lastSentTs > 0 ? `ts:${convKaState.lastSentTs}:${convKaState.usedCount || 0}` : "");
+    const expectedKaOwnership = convKaState
+      ? {
+          lastDispatchId: convKaState.lastDispatchId || "",
+          lastDispatchMode: convKaState.lastDispatchMode || "",
+          lastSentTs: convKaState.lastSentTs || 0,
+          lastIdleAnchorTs: convKaState.lastIdleAnchorTs || 0,
+          usedCount: convKaState.usedCount || 0,
+          lastColdCheckUsed: convKaState.lastColdCheckUsed || 0,
+          inKeepaliveTurn: Boolean(convKaState.inKeepaliveTurn),
+          pendingAck: Boolean(convKaState.pendingAck),
+          pendingColdCheckId: convKaState.pendingColdCheckId || "",
+          lastColdCheckedId: convKaState.lastColdCheckedId || ""
+        }
+      : null;
+    const writeKeepaliveStateIfOwned = (buildPatch, { requireInKeepaliveTurn = false } = {}) => {
+      if (!expectedKaOwnership || typeof store.setTtlKeepaliveState !== "function") return false;
+      const applyWrite = () => {
+        const curKa =
+          typeof store.getTtlKeepaliveState === "function"
+            ? store.getTtlKeepaliveState(directConvId)
+            : convKaState;
+        if (
+          !curKa ||
+          (requireInKeepaliveTurn && !curKa.inKeepaliveTurn) ||
+          (curKa.lastDispatchId || "") !== expectedKaOwnership.lastDispatchId ||
+          (curKa.lastDispatchMode || "") !== expectedKaOwnership.lastDispatchMode ||
+          (curKa.lastSentTs || 0) !== expectedKaOwnership.lastSentTs ||
+          (curKa.lastIdleAnchorTs || 0) !== expectedKaOwnership.lastIdleAnchorTs ||
+          (curKa.usedCount || 0) !== expectedKaOwnership.usedCount ||
+          (curKa.lastColdCheckUsed || 0) !== expectedKaOwnership.lastColdCheckUsed ||
+          Boolean(curKa.inKeepaliveTurn) !== expectedKaOwnership.inKeepaliveTurn ||
+          Boolean(curKa.pendingAck) !== expectedKaOwnership.pendingAck ||
+          (curKa.pendingColdCheckId || "") !== expectedKaOwnership.pendingColdCheckId ||
+          (curKa.lastColdCheckedId || "") !== expectedKaOwnership.lastColdCheckedId
+        ) {
+          return false;
+        }
+        const patch = buildPatch(curKa);
+        if (!patch || typeof patch !== "object") return false;
+        store.setTtlKeepaliveState(directConvId, patch);
+        return true;
+      };
+      if (typeof store._withWriteTx === "function") {
+        if (typeof store.open === "function") store.open();
+        return Boolean(store._withWriteTx(applyWrite));
+      }
+      return Boolean(applyWrite());
+    };
+    const markPendingColdCheckOnExit = () => {
+      if (convKaState?.inKeepaliveTurn) {
+        writeKeepaliveStateIfOwned(
+          () => ({
+            inKeepaliveTurn: false,
+            ...(pendingCheckToken ? { pendingColdCheckId: pendingCheckToken } : {}),
+            updatedTs: nowStopMs
+          }),
+          { requireInKeepaliveTurn: true }
+        );
+      }
+    };
     if (!detectedSubagent && txPath) {
       try {
         const { steps: tailSteps, mtimeMs: tailMtimeMs } = readWatchdogTranscriptTail(txPath, 32768);
@@ -284,43 +304,50 @@ export async function handleStopPayload(payload = {}, options = {}) {
           if (finalPlannerFlushedForTurn && info.prefillTs > 0) {
             stopCacheOriginTs = info.prefillTs;
           }
+          const hasUncheckedKeepaliveDispatch = Boolean(
+            convKaState &&
+              (convKaState.inKeepaliveTurn ||
+                convKaState.pendingAck ||
+                (convKaState.lastDispatchId && convKaState.lastDispatchId !== convKaState.lastColdCheckedId) ||
+                (convKaState.usedCount > 0 && (convKaState.lastColdCheckUsed || 0) < convKaState.usedCount))
+          );
           const wasKeepaliveTurn = Boolean(
-            convKaState?.inKeepaliveTurn || (finalPlannerFlushedForTurn && info.precededByKeepalivePrompt)
+            convKaState?.inKeepaliveTurn ||
+              (finalPlannerFlushedForTurn && info.precededByKeepalivePrompt && hasUncheckedKeepaliveDispatch)
           );
           if (wasKeepaliveTurn && convKaState && typeof store.setTtlKeepaliveState === "function") {
             const matchesCurrentRound =
-              finalPlannerFlushedForTurn &&
-              info.contextTokens > 0 &&
-              (convKaState.inKeepaliveTurn
-                ? (info.keepaliveRound === null || !convKaState.usedCount || info.keepaliveRound === convKaState.usedCount) &&
-                  (info.prefillTs <= 0 || !convKaState.lastSentTs || info.prefillTs >= convKaState.lastSentTs - 5_000)
-                : isKeepaliveTurnFlushedForRound(info, convKaState));
-            if (matchesCurrentRound) {
+              finalPlannerFlushedForTurn && isKeepaliveTurnFlushedForRound(info, convKaState);
+            if (matchesCurrentRound && info.cacheReadReported === true) {
               const isColdMiss = info.cacheReadTokens === 0;
-              store.setTtlKeepaliveState(directConvId, {
+              writeKeepaliveStateIfOwned((curKa) => ({
                 inKeepaliveTurn: false,
-                lastColdCheckUsed: Math.max(convKaState.usedCount || 0, convKaState.lastColdCheckUsed || 0),
-                ...(isColdMiss ? { coldMissTripped: true } : {}),
+                pendingAck: false,
+                pendingColdCheckId: "",
+                ...(pendingCheckToken ? { lastColdCheckedId: pendingCheckToken } : {}),
+                lastColdCheckUsed: Math.max(curKa.usedCount || 0, curKa.lastColdCheckUsed || 0),
+                ...(curKa.coldMissTripped || isColdMiss ? { coldMissTripped: true } : {}),
                 updatedTs: nowStopMs
-              });
-            } else if (convKaState.inKeepaliveTurn) {
-              store.setTtlKeepaliveState(directConvId, {
-                inKeepaliveTurn: false,
-                updatedTs: nowStopMs
-              });
+              }));
+            } else {
+              markPendingColdCheckOnExit();
             }
           }
-        } else if (convKaState?.inKeepaliveTurn && typeof store.setTtlKeepaliveState === "function") {
-          store.setTtlKeepaliveState(directConvId, { inKeepaliveTurn: false, updatedTs: nowStopMs });
+        } else {
+          markPendingColdCheckOnExit();
         }
-      } catch {}
-    } else if (!detectedSubagent && convKaState?.inKeepaliveTurn && typeof store.setTtlKeepaliveState === "function") {
+      } catch {
+        try {
+          markPendingColdCheckOnExit();
+        } catch {}
+      }
+    } else if (!detectedSubagent) {
       try {
-        store.setTtlKeepaliveState(directConvId, { inKeepaliveTurn: false, updatedTs: nowStopMs });
+        markPendingColdCheckOnExit();
       } catch {}
     }
 
-    const lease = recordHookLeaseTransition(store, "Stop", safePayload, {
+    const stopLeaseOptions = {
       directConvId,
       rootSessionId:
         sessionId && sessionId !== directConvId
@@ -340,8 +367,53 @@ export async function handleStopPayload(payload = {}, options = {}) {
       ...(safeOptions.stopReason !== undefined ? { stopReason: safeOptions.stopReason } : {}),
       ...(safeOptions.fullyIdle !== undefined ? { fullyIdle: safeOptions.fullyIdle } : {}),
       ...(safeOptions.error !== undefined ? { error: safeOptions.error } : {})
-    });
-    return { updated: Boolean(lease), lease };
+    };
+    const commitStopLease = () => {
+      const curLease = readWatchdogLease(store, directConvId);
+      if (existing && !curLease) {
+        return { skipped: true, reason: "lease_deleted", lease: null };
+      }
+      if (!existing && curLease) {
+        return { skipped: true, reason: "superseded_by_newer_turn", lease: curLease };
+      }
+      if (existing && curLease) {
+        const supersededByNewerTurn = Boolean(
+          (curLease.startedTs || 0) !== (existing.startedTs || 0) ||
+            (existing.phase !== WATCHDOG_PHASES.IDLE && curLease.phase === WATCHDOG_PHASES.IDLE) ||
+            (existing.phase !== WATCHDOG_PHASES.IDLE &&
+              Boolean(existing.lastUserInput) &&
+              Boolean(curLease.lastUserInput) &&
+              curLease.lastUserInput !== existing.lastUserInput) ||
+            (curLease.phase === WATCHDOG_PHASES.IDLE &&
+              (curLease.idleAnchorTs || 0) > (existing.idleAnchorTs || 0)) ||
+            (existing.phase === WATCHDOG_PHASES.IDLE &&
+              (curLease.phase !== WATCHDOG_PHASES.IDLE ||
+                (curLease.subphase || "") !== (existing.subphase || "") ||
+                (curLease.stopReason || "") !== (existing.stopReason || "") ||
+                (curLease.idleAnchorTs || 0) !== (existing.idleAnchorTs || 0) ||
+                (curLease.updatedTs || 0) !== (existing.updatedTs || 0) ||
+                (curLease.phaseChangedTs || 0) !== (existing.phaseChangedTs || 0) ||
+                (curLease.hookEvent || "") !== (existing.hookEvent || "")))
+        );
+        if (supersededByNewerTurn) {
+          return { skipped: true, reason: "superseded_by_newer_turn", lease: curLease };
+        }
+      }
+      return { skipped: false, lease: recordHookLeaseTransition(store, "Stop", safePayload, stopLeaseOptions) };
+    };
+    const leaseCommit =
+      typeof store._withWriteTx === "function"
+        ? (typeof store.open === "function" ? store.open() : undefined, store._withWriteTx(commitStopLease))
+        : commitStopLease();
+    if (leaseCommit.skipped) {
+      return { updated: false, reason: leaseCommit.reason || "superseded_by_newer_turn", lease: leaseCommit.lease };
+    }
+    if (typeof store.markSessionWorkspaceIdle === "function") {
+      try {
+        store.markSessionWorkspaceIdle(directConvId, { nowMs: nowStopMs, source: "Stop" });
+      } catch {}
+    }
+    return { updated: Boolean(leaseCommit.lease), lease: leaseCommit.lease };
   } catch {
     return { updated: false, reason: "fail_open" };
   } finally {
@@ -363,7 +435,7 @@ async function main() {
     return;
   }
 
-  const raw = (await readStdin()).trim();
+  const raw = (await readStdin(1000)).trim();
   if (!raw) {
     process.stdout.write(STOP_ALLOW_OUTPUT);
     return;
@@ -386,18 +458,6 @@ async function main() {
 }
 
 const __selfPath = path.resolve(fileURLToPath(import.meta.url));
-function isSameFilePath(a, b) {
-  if (!a || !b) return false;
-  const norm = (p) => {
-    const resolved = path.resolve(p);
-    let real = resolved;
-    try {
-      real = fs.realpathSync(resolved);
-    } catch {}
-    return process.platform === "win32" ? real.toLowerCase() : real;
-  };
-  return norm(a) === norm(b);
-}
 const isDirectRun = Boolean(process.argv[1] && isSameFilePath(process.argv[1], __selfPath));
 if (isDirectRun) {
   main().catch(() => {

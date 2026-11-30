@@ -23,6 +23,7 @@ import {
 import { cleanStringArg } from "../hooks/pre-tool-use.mjs";
 import { extractInvalidationTargets } from "../hooks/post-tool-use.mjs";
 import { assemblePrefixStableStartup } from "../hooks/session-start.mjs";
+import { readDashboardHtml } from "./helpers/dashboard-html.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -279,11 +280,12 @@ test("P0 PreInvocation hook + benchmark cache CLI: emits UI-only zero-prefix-pol
     const tailSteps = readTranscriptTail(transcriptPath, 32768);
     assert.ok(tailSteps.some((s) => s.type === "PLANNER_RESPONSE" && s.step_index === 10));
 
-    // First invocation emits UI-only metadata.user_markdown with EMPTY systemMessage (0 model tokens!)
+    // First invocation (with opt-in inline alerts) emits UI-only metadata.user_markdown with EMPTY systemMessage (0 model tokens!)
     const r1 = runHook(
       "hooks/pre-invocation.mjs",
       { conversationId: "inv-sess-1", transcriptPath, invocationNum: 11 },
-      tmpDb
+      tmpDb,
+      { AGY_DART_CACHE_WATCH_INLINE_ALERTS: "1" }
     );
     assert.equal(r1.injectSteps?.length, 1);
     assert.equal(r1.injectSteps[0].systemMessage.systemMessage, "");
@@ -296,7 +298,8 @@ test("P0 PreInvocation hook + benchmark cache CLI: emits UI-only zero-prefix-pol
     const r2 = runHook(
       "hooks/pre-invocation.mjs",
       { conversationId: "inv-sess-1", transcriptPath, invocationNum: 12 },
-      tmpDb
+      tmpDb,
+      { AGY_DART_CACHE_WATCH_INLINE_ALERTS: "1" }
     );
     assert.equal(r2.injectSteps, undefined);
 
@@ -999,7 +1002,7 @@ test("Hardening regressions: Store lifetime toggles, pruneByTtl empty string saf
     assert.equal(editDiag.duplicateReadCount, 1, "Read after apply_edits is fresh (0 dup), then cross-slash view_file is 1 dup");
 
     // 7. Sidecar dashboard inline <script> parses cleanly as valid JS and escapes HTML
-    const html = fs.readFileSync(path.join(ROOT, "sidecars", "dashboard", "index.html"), "utf8");
+    const html = readDashboardHtml();
     const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
     assert.ok(scriptMatches.length >= 1);
     for (const m of scriptMatches) {

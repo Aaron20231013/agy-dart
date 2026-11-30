@@ -4,81 +4,45 @@
  * Fast (<5ms) tail scan of transcript.jsonl for server-side KV-cache protection.
  * Uses Antigravity's zero-prefix-pollution UI-only `metadata.user_markdown`
  * (with empty `systemMessage: ""`) so alerts never mutate the model prompt prefix.
+ * Inline `metadata.user_markdown` step emission is opt-in (`cacheWatchInlineAlerts`,
+ * default `false`) to avoid Antigravity host `utils.ScrubInternalFields` panics on
+ * `map<string, string>` metadata (upstream google-antigravity/antigravity-cli#1394 & #1845),
+ * while keeping all non-banner bookkeeping (compaction invalidation, TTL calibration,
+ * receipt claims, turn sequence, and Sidecar/desktop watchdog leases) active.
  */
 import { executionReceiptsFromSteps, fastToolClaimsFromSteps } from "../context/lib/execution-receipts.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { enableVersionedCompileCache } from "./compile-cache.mjs";
+import {
+  enableVersionedCompileCache,
+  isSameFilePath,
+  readStdin,
+  resolveDirectConversationId,
+  resolveSessionId
+} from "./compile-cache.mjs";
 import { getConfigSnapshot } from "../context/lib/config.js";
+import { computeStepCostUsd, isHighReasoningModel } from "../context/lib/cache/profiles.js";
 
 const CONTEXT_WARN_TOKENS = 130000;
 const CONTEXT_CRITICAL_TOKENS = 160000;
+const DEFAULT_THINKING_BURN_MIN_TOKENS = 30000;
+const DEFAULT_THINKING_BURN_MIN_COST_SHARE_PCT = 60;
 
-function readStdin(timeoutMs = 1000) {
-  return new Promise((resolve) => {
-    let data = "";
-    let settled = false;
-    const onData = (chunk) => {
-      data += chunk;
-    };
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      process.stdin.off("data", onData);
-      process.stdin.off("end", done);
-      process.stdin.off("error", done);
-      try {
-        process.stdin.pause();
-        process.stdin.unref?.();
-      } catch {}
-      resolve(data);
-    };
-    const timer = setTimeout(done, timeoutMs);
-    timer.unref();
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", onData);
-    process.stdin.on("end", done);
-    process.stdin.on("error", done);
-  });
-}
-
-function resolveSessionId(payload = {}) {
-  return (
-    payload.rootConversationId ||
-    payload.root_conversation_id ||
-    payload.common?.rootConversationId ||
-    payload.common?.root_conversation_id ||
-    payload.parentConversationId ||
-    payload.parent_conversation_id ||
-    payload.common?.parentConversationId ||
-    payload.common?.parent_conversation_id ||
-    payload.conversationId ||
-    payload.conversation_id ||
-    payload.common?.conversationId ||
-    payload.common?.conversation_id ||
-    payload.sessionId ||
-    payload.session_id ||
-    process.env.ANTIGRAVITY_ROOT_CONVERSATION_ID ||
-    process.env.ANTIGRAVITY_PARENT_CONVERSATION_ID ||
-    process.env.ANTIGRAVITY_CONVERSATION_ID ||
-    "default"
-  );
-}
-
-function resolveDirectConversationId(payload = {}) {
-  return (
-    payload.conversationId ||
-    payload.conversation_id ||
-    payload.common?.conversationId ||
-    payload.common?.conversation_id ||
-    payload.sessionId ||
-    payload.session_id ||
-    process.env.ANTIGRAVITY_CONVERSATION_ID ||
-    "default"
-  );
+function extractPreInvocationPayloadCwd(payload = {}) {
+  if (!payload || typeof payload !== "object") return "";
+  if (typeof payload.cwd === "string" && payload.cwd.trim()) return payload.cwd.trim();
+  const lists = [payload.workspacePaths, payload.workspace_paths, payload.workspaceRoots, payload.workspace_roots];
+  for (const list of lists) {
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        const raw = typeof item === "string" ? item : item?.uri || item?.path || "";
+        if (typeof raw === "string" && raw.trim()) return raw.trim();
+      }
+    }
+  }
+  return "";
 }
 
 function formatDuration(sec) {
@@ -184,7 +148,17 @@ function formatChatWindowBadge(workspaceLabel = "", convTitle = "", isZh = false
 
 export function evaluateCacheAlerts(
   diag,
-  { sessionId, store, invocationNum = null, lang = null, isBackgroundWakeup = false }
+  {
+    sessionId,
+    store,
+    invocationNum = null,
+    lang = null,
+    isBackgroundWakeup = false,
+    thinkingBurnAlert = true,
+    thinkingBurnMinTokens = DEFAULT_THINKING_BURN_MIN_TOKENS,
+    thinkingBurnMinCostSharePct = DEFAULT_THINKING_BURN_MIN_COST_SHARE_PCT,
+    nowMs = Date.now()
+  }
 ) {
   const alerts = [];
   if (!diag || diag.turnsWithUsage === 0) return alerts;
@@ -208,6 +182,7 @@ export function evaluateCacheAlerts(
   const ttlExpiringKey = `cache_alert:${sessionId}:ttl_expiring_turn`;
   const mediaKey = `cache_alert:${sessionId}:media`;
   const loopKey = `cache_alert:${sessionId}:loop`;
+  const thinkingBurnKey = `cache_alert:${sessionId}:thinking_burn`;
   const getAlertMeta = (k, def = "") =>
     typeof store.getTimedMeta === "function" ? store.getTimedMeta(k, def) : store.getMeta(k, def);
   const setAlertMeta = (k, v) =>
@@ -231,30 +206,47 @@ export function evaluateCacheAlerts(
   const needsHandoffCue =
     diag.compactAdvice === "critical_compact" || diag.compactAdvice === "opportunistic_cold_compact";
 
+  const checkStatus = diag.checkStatus && typeof diag.checkStatus === "object" ? diag.checkStatus : null;
+  const latestCheck = checkStatus?.latestCheck || null;
+  const latestRealFailure = checkStatus?.latestRealFailure || null;
+  const unresolvedFailures = Array.isArray(checkStatus?.unresolvedFailures) ? checkStatus.unresolvedFailures : [];
+  const latestIsTimeout = latestCheck?.outcome === "timeout";
+  const hasActiveCheckFailure = Boolean(
+    latestCheck?.outcome === "fail" ||
+      unresolvedFailures.length > 0 ||
+      (diag.loopWatch?.editFailOscillations || 0) >= 2
+  );
+  const suppressDelayHotCache = Boolean(latestIsTimeout || hasActiveCheckFailure);
+  const timeoutKey = `cache_alert:${sessionId}:check_timeout`;
+  let emittedCriticalWatermark = false;
+
   // 1. Context Watermark alert (fires once per threshold crossing: ok -> warn -> critical)
   if (diag.watermark === "critical" && prevWm !== "critical") {
+    emittedCriticalWatermark = true;
     setAlertMeta(wmKey, "critical");
     const hitPct = (diag.weightedHitRate * 100).toFixed(0);
     if (isZh) {
       const wasteHint = wastedUsdStr ? `，重填浪费约 ${wastedUsdStr}` : "";
-      const handoffHint = needsHandoffCue ? "（建议先复制右侧面板「**交接简报**」）" : "";
+      const handoffHint = needsHandoffCue ? "先复制右侧面板「**交接简报**」，记下做到哪儿，再执行 `/compact <focus>`" : "建议在当前任务阶段收尾后执行 `/compact <focus>`";
       alerts.push(
-        `当前上下文已达 **${formatK(diag.currentContextTokens)} tokens**（告急水位 >= ${formatK(effectiveCrit)}${windowLabel}，缓存命中率 ${hitPct}%${wasteHint}）。建议在当前任务阶段收尾后执行 \`/compact\`${handoffHint}，随后调用 \`ctx_resume\`。`
+        `这段对话快满了（当前 **${formatK(diag.currentContextTokens)} tokens**，告急水位 >= ${formatK(effectiveCrit)}${windowLabel}，缓存命中率 ${hitPct}%${wasteHint}）。${handoffHint}，随后调用 \`ctx_resume\`。`
       );
     } else {
       const wasteHint = wastedUsdStr ? `, ~${wastedUsdStr} wasted` : "";
-      const handoffHint = needsHandoffCue ? " (or copy Sidecar **Handoff Brief**)" : "";
+      const handoffHint = needsHandoffCue ? "Copy Sidecar **Handoff Brief** first before `/compact <focus>`" : "Consider `/compact <focus>` at the next milestone";
       alerts.push(
-        `Context at **${formatK(diag.currentContextTokens)} tokens** (critical watermark >= ${formatK(effectiveCrit)}${windowLabel}, cache hit ${hitPct}%${wasteHint}). Consider \`/compact\`${handoffHint} at the next milestone, then call \`ctx_resume\`.`
+        `This conversation is nearly full (**${formatK(diag.currentContextTokens)} tokens**, critical watermark >= ${formatK(effectiveCrit)}${windowLabel}, cache hit ${hitPct}%${wasteHint}). ${handoffHint}, then call \`ctx_resume\`.`
       );
     }
   } else if (diag.watermark === "warn" && prevWm !== "warn" && prevWm !== "critical") {
     if (diag.compactAdvice === "opportunistic_cold_compact" && (isMidTurnContinuation || isBackgroundWakeup)) {
       // Suppress cold-compact handoff banner during mid-turn tool execution loops or background subagent wakeups
+    } else if (diag.compactAdvice === "delay_hot_cache" && suppressDelayHotCache) {
+      // Never emit "delay /compact, keep going" alongside a failing or timed-out check even when hit rate is high
     } else {
       setAlertMeta(wmKey, "warn");
       const hitPct = (diag.weightedHitRate * 100).toFixed(0);
-      if (diag.compactAdvice === "delay_hot_cache") {
+      if (diag.compactAdvice === "delay_hot_cache" && !suppressDelayHotCache) {
         const tempRaw = String(diag.cacheTemperature || "warm").toLowerCase();
         if (isZh) {
           const tempZh = tempRaw === "hot" ? "热缓存" : "温缓存";
@@ -272,8 +264,8 @@ export function evaluateCacheAlerts(
       } else if (diag.compactAdvice === "opportunistic_cold_compact") {
         alerts.push(
           isZh
-            ? `当前上下文已达 **${formatK(diag.currentContextTokens)} tokens**（偏高水位 >= ${formatK(effectiveWarn)}${windowLabel}，缓存已冷）。当前适合复制右侧面板「**交接简报**」后执行 \`/compact\`，再调用 \`ctx_resume\`。`
-            : `Context reached **${formatK(diag.currentContextTokens)} tokens** (high watermark >= ${formatK(effectiveWarn)}${windowLabel}, cache cold). Good moment for Sidecar **Handoff Brief** + \`/compact\`, then \`ctx_resume\`.`
+            ? `当前上下文已达 **${formatK(diag.currentContextTokens)} tokens**（偏高水位 >= ${formatK(effectiveWarn)}${windowLabel}，缓存已冷）。当前适合复制右侧面板「**交接简报**」后执行 \`/compact <focus>\`，再调用 \`ctx_resume\`（旁支查询可用 \`/btw\` 隔离）。`
+            : `Context reached **${formatK(diag.currentContextTokens)} tokens** (high watermark >= ${formatK(effectiveWarn)}${windowLabel}, cache cold). Good moment for Sidecar **Handoff Brief** + \`/compact <focus>\`, then \`ctx_resume\` (use \`/btw\` for quick side questions).`
         );
       } else {
         alerts.push(
@@ -310,8 +302,8 @@ export function evaluateCacheAlerts(
                 ? "自定义 "
                 : "";
           const compactTailZh = needsHandoffCue
-            ? "若准备压缩，建议先复制右侧面板「**交接简报**」再执行 `/compact`，随后调用 `ctx_resume`。"
-            : "若准备切换任务，适合顺手执行 `/compact`。";
+            ? "若准备压缩，建议先复制右侧面板「**交接简报**」再执行 `/compact <focus>`，随后调用 `ctx_resume`。"
+            : "若准备切换任务，适合顺手执行 `/compact <focus>`。";
           alerts.push(
             `已空闲 **${formatDuration(diag.idleSeconds)}**（超过 ${ttlSourceZh}${formatDuration(diag.cacheTtlSec)} 缓存 TTL），当前上下文 **${formatK(diag.currentContextTokens)} tokens**${costHint}——下一轮将触发冷重填。${compactTailZh}`
           );
@@ -323,8 +315,8 @@ export function evaluateCacheAlerts(
                 ? " configured"
                 : "";
           const compactTail = needsHandoffCue
-            ? "Good moment to copy Sidecar **Handoff Brief** + `/compact`, then `ctx_resume`."
-            : "Good moment to `/compact` if switching tasks.";
+            ? "Good moment to copy Sidecar **Handoff Brief** + `/compact <focus>`, then `ctx_resume`."
+            : "Good moment to `/compact <focus>` if switching tasks.";
           alerts.push(
             `Idle **${formatDuration(diag.idleSeconds)}** (>${formatDuration(diag.cacheTtlSec)}${ttlSourceTag} KV-cache TTL) at **${formatK(diag.currentContextTokens)} tokens**${costHint} — next turn will re-prefill cold. ${compactTail}`
           );
@@ -339,8 +331,8 @@ export function evaluateCacheAlerts(
         const costHint = estimateColdReprefillHint(diag, isZh);
         alerts.push(
           isZh
-            ? `**${formatK(diag.currentContextTokens)} tokens** 热缓存将在 **${remLabel}** 后过期${costHint}——尽快发送下一句可续热，或在过期后复制右侧面板「**交接简报**」执行 \`/compact\`。`
-            : `KV-cache expiring in **${remLabel}** at **${formatK(diag.currentContextTokens)} tokens**${costHint} — send your next turn soon to stay warm, or copy Sidecar **Handoff Brief** before \`/compact\`.`
+            ? `**${formatK(diag.currentContextTokens)} tokens** 热缓存将在 **${remLabel}** 后过期${costHint}——尽快发送下一句可续热，或在过期后复制右侧面板「**交接简报**」执行 \`/compact <focus>\`。`
+            : `KV-cache expiring in **${remLabel}** at **${formatK(diag.currentContextTokens)} tokens**${costHint} — send your next turn soon to stay warm, or copy Sidecar **Handoff Brief** before \`/compact <focus>\`.`
         );
       }
     }
@@ -353,50 +345,136 @@ export function evaluateCacheAlerts(
       setAlertMeta(mediaKey, "1");
       alerts.push(
         isZh
-          ? `当前 **${formatK(diag.currentContextTokens)} tokens** 会话中包含 **${diag.totalMediaCount} 个图片/多模态附件**（首字延迟可能放大 3–7 倍）。建议将截图检查委派给纯文本子代理或执行 \`/compact\`。`
-          : `${diag.totalMediaCount} media/image item(s) active in a **${formatK(diag.currentContextTokens)}-token** session (3–7x TTFT cliff risk). Delegate screenshot checks to a text-only subagent or \`/compact\`.`
+          ? `当前 **${formatK(diag.currentContextTokens)} tokens** 会话中包含 **${diag.totalMediaCount} 个图片/多模态附件**（首字延迟可能放大 3–7 倍）。建议将截图检查委派给纯文本子代理或执行 \`/compact <focus>\`。`
+          : `${diag.totalMediaCount} media/image item(s) active in a **${formatK(diag.currentContextTokens)}-token** session (3–7x TTFT cliff risk). Delegate screenshot checks to a text-only subagent or \`/compact <focus>\`.`
       );
     }
   }
 
-  // 4. Doom-loop / edit<->fail oscillation convergence alert (fires once per escalation level, resets on convergence)
+  // 4. Latest check timeout notice (aligned with dashboard guidance; never inflates oscillation)
+  if (latestIsTimeout) {
+    if (!emittedCriticalWatermark && diag.watermark !== "critical") {
+      const timeoutStamp = `${latestCheck.stepIndex ?? ""}:${latestCheck.name || ""}:${latestCheck.at || ""}`;
+      if (getAlertMeta(timeoutKey, "") !== timeoutStamp) {
+        setAlertMeta(timeoutKey, timeoutStamp);
+        if (isZh) {
+          const priorHint = latestRealFailure?.name
+            ? `（上一次未解决报错：\`${latestRealFailure.name}\`）`
+            : "";
+          alerts.push(`检查超时，结果还不知道。可以重跑这项检查。${priorHint}`);
+        } else {
+          const priorHint = latestRealFailure?.name
+            ? ` (Previous unresolved failure: \`${latestRealFailure.name}\`)`
+            : "";
+          alerts.push(`Check timed out — outcome is still unknown. You can re-run this check.${priorHint}`);
+        }
+      }
+    }
+  } else if (getAlertMeta(timeoutKey, "")) {
+    store.deleteMeta(timeoutKey);
+  }
+
+  // 5. Doom-loop / edit<->fail oscillation convergence alert (fires once per escalation level, resets on convergence)
   const lw = diag.loopWatch;
   if (lw && (lw.status === "warn" || lw.status === "critical")) {
-    const prevLoop = getAlertMeta(loopKey, "");
-    const shouldEmit =
-      (lw.status === "critical" && prevLoop !== "critical") ||
-      (lw.status === "warn" && prevLoop !== "warn" && prevLoop !== "critical");
-    if (shouldEmit) {
-      setAlertMeta(loopKey, lw.status);
-      const details = [];
-      if (lw.editFailOscillations >= 2) {
-        const hasFiles = Array.isArray(lw.oscillatingFiles) && lw.oscillatingFiles.length > 0;
+    const suppressOscForTimeoutOrCritical =
+      emittedCriticalWatermark ||
+      diag.watermark === "critical" ||
+      (latestIsTimeout && lw.reason === "edit_fail_oscillation");
+    if (!suppressOscForTimeoutOrCritical) {
+      const prevLoop = getAlertMeta(loopKey, "");
+      const shouldEmit =
+        (lw.status === "critical" && prevLoop !== "critical") ||
+        (lw.status === "warn" && prevLoop !== "warn" && prevLoop !== "critical");
+      if (shouldEmit) {
+        setAlertMeta(loopKey, lw.status);
+        const details = [];
+        if (lw.editFailOscillations >= 2) {
+          const hasFiles = Array.isArray(lw.oscillatingFiles) && lw.oscillatingFiles.length > 0;
+          if (isZh) {
+            const filesPartZh = hasFiles ? `（\`${lw.oscillatingFiles.join("`, `")}\`）` : "";
+            const roundsZh = lw.editFailOscillations === 2 ? "两轮" : `${lw.editFailOscillations} 轮`;
+            details.push(`这个文件${filesPartZh}改了${roundsZh}，检查都没过`);
+          } else {
+            const filesPart = hasFiles ? ` on \`${lw.oscillatingFiles.join("`, `")}\`` : "";
+            details.push(`**${lw.editFailOscillations}x edit↔fail oscillation**${filesPart}`);
+          }
+        }
+        const hasRepeat = lw.reason === "repeat_loop" || lw.reason === "repeat_and_oscillation";
+        if (hasRepeat && lw.maxRepeatCount >= 3) {
+          if (isZh) {
+            const callPartZh = lw.topRepeatedCall ? `（\`${lw.topRepeatedCall}\` ×${lw.maxRepeatCount}）` : `（×${lw.maxRepeatCount}）`;
+            details.push(`**${Math.round((lw.repeatRate || 0) * 100)}% 重复工具调用**${callPartZh}`);
+          } else {
+            const callPart = lw.topRepeatedCall ? ` (\`${lw.topRepeatedCall}\` ×${lw.maxRepeatCount})` : ` (×${lw.maxRepeatCount})`;
+            details.push(`**${Math.round((lw.repeatRate || 0) * 100)}% tool repeat rate**${callPart}`);
+          }
+        }
         if (isZh) {
-          const filesPartZh = hasFiles ? `（\`${lw.oscillatingFiles.join("`, `")}\`）` : "";
-          details.push(`**${lw.editFailOscillations} 次改错↔失败震荡**${filesPartZh}`);
+          const zhText =
+            lw.editFailOscillations >= 2 && !hasRepeat
+              ? `${details.join(" + ")}。先看最近一次报错。`
+              : `死循环收敛监控（${lw.status.toUpperCase()}）：${details.join(" + ")}。先看最近一次报错，暂停重复打补丁。`;
+          alerts.push(zhText);
         } else {
-          const filesPart = hasFiles ? ` on \`${lw.oscillatingFiles.join("`, `")}\`` : "";
-          details.push(`**${lw.editFailOscillations}x edit↔fail oscillation**${filesPart}`);
+          alerts.push(
+            `Convergence watch (${lw.status.toUpperCase()}): ${details.join(" + ")}. Inspect the latest error first before editing again.`
+          );
         }
       }
-      const hasRepeat = lw.reason === "repeat_loop" || lw.reason === "repeat_and_oscillation";
-      if (hasRepeat && lw.maxRepeatCount >= 3) {
-        if (isZh) {
-          const callPartZh = lw.topRepeatedCall ? `（\`${lw.topRepeatedCall}\` ×${lw.maxRepeatCount}）` : `（×${lw.maxRepeatCount}）`;
-          details.push(`**${Math.round((lw.repeatRate || 0) * 100)}% 重复工具调用**${callPartZh}`);
-        } else {
-          const callPart = lw.topRepeatedCall ? ` (\`${lw.topRepeatedCall}\` ×${lw.maxRepeatCount})` : ` (×${lw.maxRepeatCount})`;
-          details.push(`**${Math.round((lw.repeatRate || 0) * 100)}% tool repeat rate**${callPart}`);
-        }
-      }
-      alerts.push(
-        isZh
-          ? `死循环收敛监控（${lw.status.toUpperCase()}）：${details.join(" + ")}。建议暂停重复打补丁，重新核查根因或切换策略。`
-          : `Convergence watch (${lw.status.toUpperCase()}): ${details.join(" + ")}. Pause repetitive patching, re-check root cause/assumptions, or pivot strategy.`
-      );
     }
   } else if (lw && lw.status === "ok" && getAlertMeta(loopKey, "")) {
     store.deleteMeta(loopKey);
+  }
+
+  // 6. High-reasoning thinking token burn alert (once per session)
+  if (thinkingBurnAlert !== false && !isBackgroundWakeup && !getAlertMeta(thinkingBurnKey, "")) {
+    const minTokens =
+      Number.isFinite(Number(thinkingBurnMinTokens)) && Number(thinkingBurnMinTokens) > 0
+        ? Math.floor(Number(thinkingBurnMinTokens))
+        : DEFAULT_THINKING_BURN_MIN_TOKENS;
+    const minSharePct =
+      Number.isFinite(Number(thinkingBurnMinCostSharePct)) && Number(thinkingBurnMinCostSharePct) > 0
+        ? Math.min(100, Math.max(1, Number(thinkingBurnMinCostSharePct)))
+        : DEFAULT_THINKING_BURN_MIN_COST_SHARE_PCT;
+    const thinkingTokens = Number(diag.thinkingTokensTotal || 0);
+    const modelName = typeof diag.currentModel === "string" ? diag.currentModel.trim() : "";
+    if (thinkingTokens >= minTokens && isHighReasoningModel(modelName)) {
+      const uncachedIn = Math.max(0, Number(diag.uncachedInputTokensTotal || 0));
+      const cachedIn = Math.max(0, Number(diag.cachedTokensTotal || 0));
+      const createIn = Math.max(0, Number(diag.cacheCreationTokensTotal || 0));
+      const visibleOut = Math.max(0, Number(diag.outputTokensTotal || 0));
+      const stepCost = computeStepCostUsd(
+        {
+          inputTokens: uncachedIn,
+          cacheReadTokens: cachedIn,
+          cacheCreationTokens: createIn,
+          outputTokens: visibleOut,
+          thinkingTokens
+        },
+        modelName,
+        nowMs
+      );
+      const thinkingUsd = stepCost.thinkingUsd;
+      let totalUsd = stepCost.totalUsd;
+      if (uncachedIn === 0 && cachedIn === 0 && createIn === 0 && Number(diag.estimatedInputCostUsd || 0) > 0) {
+        totalUsd += Number(diag.estimatedInputCostUsd);
+      }
+      const rawSharePct = totalUsd > 0 ? (thinkingUsd / totalUsd) * 100 : 0;
+      if (totalUsd > 0 && rawSharePct >= minSharePct) {
+        setAlertMeta(thinkingBurnKey, "1");
+        const sharePct = Math.min(100, Math.round(rawSharePct));
+        const thinkingUsdStr = formatUsdShort(thinkingUsd);
+        const safeModel = modelName.replace(/[`\r\n]/g, "").trim() || "unknown";
+        const usdPartZh = thinkingUsdStr ? `约 ${thinkingUsdStr}，` : "";
+        const usdPartEn = thinkingUsdStr ? `~${thinkingUsdStr}, ` : "";
+        alerts.push(
+          isZh
+            ? `思考 Token 已累计 **${formatK(thinkingTokens)} tokens**（${usdPartZh}占本会话估算账单 **${sharePct}%**，当前模型 \`${safeModel}\`）。若已完成方案设计进入常规改码，建议切至 \`High\`/轻量模型或开启 \`agy-cmd\` 轻执行以节省额度。`
+            : `Thinking tokens reached **${formatK(thinkingTokens)}** (${usdPartEn}**${sharePct}%** of estimated session cost on \`${safeModel}\`). Once past planning into routine coding, consider switching to \`High\` / a lighter model or enabling \`agy-cmd\` light execution to save quota.`
+        );
+      }
+    }
   }
 
   return alerts;
@@ -444,7 +522,7 @@ async function main() {
     return;
   }
 
-  const raw = (await readStdin()).trim();
+  const raw = (await readStdin(1000)).trim();
   if (!raw) {
     process.stdout.write("{}\n");
     return;
@@ -569,6 +647,56 @@ async function main() {
       }
     }
 
+    let preReadExistingLease = null;
+    let didPreReadExistingLease = false;
+    const resolvePreDiagWorkspaceCwd = () => {
+      try {
+        const directPayloadCwd = watchdogLeaseMod?.extractPayloadWorkspaceRoot
+          ? watchdogLeaseMod.extractPayloadWorkspaceRoot(payload)
+          : typeof payload.cwd === "string"
+            ? payload.cwd.trim()
+            : "";
+        if (directPayloadCwd) return directPayloadCwd;
+      } catch {}
+      if (targetConvId && targetConvId !== "default") {
+        if ((dbExists || store.db) && typeof watchdogLeaseMod?.readWatchdogLease === "function") {
+          try {
+            didPreReadExistingLease = true;
+            preReadExistingLease = watchdogLeaseMod.readWatchdogLease(store, targetConvId);
+            if (preReadExistingLease?.cwd) return preReadExistingLease.cwd;
+          } catch {}
+        }
+        if ((dbExists || store.db) && typeof store.getSessionCheckpoint === "function") {
+          try {
+            const candidateSids = [targetConvId];
+            if (sessionId && sessionId !== "default" && sessionId !== targetConvId) {
+              candidateSids.push(sessionId);
+            }
+            for (const sid of candidateSids) {
+              const cp = store.getSessionCheckpoint(sid);
+              if (cp && typeof cp.worktree === "string" && cp.worktree.trim()) {
+                return cp.worktree.trim();
+              }
+            }
+          } catch {}
+        }
+        if (typeof watchdogLeaseMod?.lookupConversationSummary === "function") {
+          try {
+            const allowDefaultSummaryDb =
+              Boolean(process.env.AGY_DART_SUMMARY_DB_PATH) || cfgSnapshot.sources.dbPath === "default";
+            const quickSummary = watchdogLeaseMod.lookupConversationSummary(targetConvId, {
+              payload,
+              transcriptPath,
+              allowDefaultDb: allowDefaultSummaryDb,
+              checkSubagent: false
+            });
+            if (quickSummary?.cwd) return quickSummary.cwd;
+          } catch {}
+        }
+      }
+      return "";
+    };
+
     let diag = null;
     let loadedSteps = [];
     let txStatMtimeMs = 0;
@@ -587,9 +715,11 @@ async function main() {
       const steps = readTranscriptTail(transcriptPath, 131072, { minUsageSteps: 2 });
       loadedSteps = steps;
       if (steps.length > 0) {
+        const preDiagWorkspaceCwd = resolvePreDiagWorkspaceCwd();
         const diagOpts = {
           conversationId: targetConvId && targetConvId !== "default" ? targetConvId : ""
         };
+        if (preDiagWorkspaceCwd) diagOpts.workspaceCwd = preDiagWorkspaceCwd;
         if (effectiveCfg.cacheTtlSec !== null) diagOpts.ttlSec = effectiveCfg.cacheTtlSec;
         if (effectiveCfg.windowTokens !== null) diagOpts.windowTokens = effectiveCfg.windowTokens;
         if (effectiveCfg.warnTokens !== null) diagOpts.warnTokens = effectiveCfg.warnTokens;
@@ -656,8 +786,9 @@ async function main() {
       }
       if (targetConvId && targetConvId !== "default") {
         try {
-          existingLease =
-            (dbExists || store.db) && typeof watchdogLeaseMod.readWatchdogLease === "function"
+          existingLease = didPreReadExistingLease
+            ? preReadExistingLease
+            : (dbExists || store.db) && typeof watchdogLeaseMod.readWatchdogLease === "function"
               ? watchdogLeaseMod.readWatchdogLease(store, targetConvId)
               : null;
           if (existingLease?.isSubagent) {
@@ -995,7 +1126,16 @@ async function main() {
           !isBackgroundWakeup &&
           !isMidTurnContinuation &&
           kaState &&
-          (kaState.usedCount > 0 || kaState.pendingAck || kaState.coldMissTripped || kaState.inKeepaliveTurn) &&
+          (kaState.usedCount > 0 ||
+            kaState.pendingAck ||
+            kaState.coldMissTripped ||
+            kaState.inKeepaliveTurn ||
+            Boolean(kaState.lastDispatchId) ||
+            Boolean(kaState.pendingColdCheckId) ||
+            kaState.lastIdleAnchorTs > 0 ||
+            kaState.lastSentTs > 0 ||
+            kaState.lastAttemptTs > 0 ||
+            Boolean(kaState.lastError)) &&
           typeof store.resetTtlKeepaliveState === "function"
         ) {
           store.resetTtlKeepaliveState(targetConvId);
@@ -1067,8 +1207,28 @@ async function main() {
       ensureTurnSeqBumped();
     }
 
+    const preInvWorkspaceCwd = resolvedCwd || extractPreInvocationPayloadCwd(payload);
     if (
-      (watchdogActive || ttlNotifyActive || ttlKeepaliveExplicit || watermarkNotifyActive) &&
+      !isKeepaliveTurn &&
+      preInvWorkspaceCwd &&
+      targetConvId &&
+      targetConvId !== "default" &&
+      typeof store.recordSessionWorkspace === "function"
+    ) {
+      try {
+        store.recordSessionWorkspace(targetConvId, preInvWorkspaceCwd, {
+          rootSessionId:
+            sessionId && sessionId !== targetConvId
+              ? sessionId
+              : resolvedParentConvId || sessionId,
+          active: true,
+          source: "PreInvocation"
+        });
+      } catch {}
+    }
+
+    if (
+      (watchdogActive || ttlNotifyActive || ttlKeepaliveExplicit || watermarkNotifyActive || isKeepaliveTurn) &&
       targetConvId &&
       targetConvId !== "default" &&
       watchdogLeaseMod?.recordHookLeaseTransition
@@ -1104,8 +1264,37 @@ async function main() {
       } catch {}
     }
 
-    // Inherit parent pause state for subagents, while isolating alert suppression keys per direct conversation
-    if (isKeepaliveTurn || !effectiveCfg.cacheWatch || store.isPaused(sessionId) || (isSubagentConv && store.isPaused(targetConvId)) || !diag) {
+    // Preserve dual-side desktop watermark reset after /compact even when inline chat banners are disabled
+    if (
+      diag &&
+      diag.watermark === "ok" &&
+      targetConvId &&
+      targetConvId !== "default" &&
+      (dbExists || store.db)
+    ) {
+      try {
+        const wmDesktopKey = `cache_alert:${targetConvId}:wm_desktop`;
+        const prevWmDesktop =
+          typeof store.getTimedMeta === "function"
+            ? store.getTimedMeta(wmDesktopKey, "")
+            : store.getMeta(wmDesktopKey, "");
+        if (prevWmDesktop) {
+          store.deleteMeta(wmDesktopKey);
+        }
+      } catch {}
+    }
+
+    // Inherit parent pause state for subagents, while isolating alert suppression keys per direct conversation.
+    // Inline `metadata.user_markdown` step emission is gated behind explicit opt-in (`cacheWatchInlineAlerts`)
+    // to prevent host-side `proto_utils.go:34` panics on Antigravity builds affected by upstream #1394/#1845.
+    if (
+      isKeepaliveTurn ||
+      !effectiveCfg.cacheWatch ||
+      !effectiveCfg.cacheWatchInlineAlerts ||
+      store.isPaused(sessionId) ||
+      (isSubagentConv && store.isPaused(targetConvId)) ||
+      !diag
+    ) {
       store.close();
       store = null;
       process.stdout.write("{}\n");
@@ -1119,7 +1308,10 @@ async function main() {
       store,
       invocationNum: payload?.invocationNum ?? payload?.invocation_num ?? null,
       lang: uiLang,
-      isBackgroundWakeup
+      isBackgroundWakeup,
+      thinkingBurnAlert: effectiveCfg.thinkingBurnAlert,
+      thinkingBurnMinTokens: effectiveCfg.thinkingBurnMinTokens,
+      thinkingBurnMinCostSharePct: effectiveCfg.thinkingBurnMinCostSharePct
     });
     store.close();
     store = null;
@@ -1159,18 +1351,6 @@ async function main() {
 }
 
 const __selfPath = path.resolve(fileURLToPath(import.meta.url));
-function isSameFilePath(a, b) {
-  if (!a || !b) return false;
-  const norm = (p) => {
-    const resolved = path.resolve(p);
-    let real = resolved;
-    try {
-      real = fs.realpathSync(resolved);
-    } catch {}
-    return process.platform === "win32" ? real.toLowerCase() : real;
-  };
-  return norm(a) === norm(b);
-}
 const isDirectRun = Boolean(process.argv[1] && isSameFilePath(process.argv[1], __selfPath));
 if (isDirectRun) {
   main().catch(() => {

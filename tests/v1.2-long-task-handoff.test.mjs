@@ -27,6 +27,7 @@ import { countTestCasesInSource } from "../scripts/gen-review-brief.mjs";
 import { auditPrefixBudget } from "../scripts/prefix-budget.mjs";
 import { extractLocalSpecifiers, verifyPackageManifest } from "../scripts/verify-package-graph.mjs";
 import { createStandaloneServer, registerSidecarRoutes } from "../sidecars/dashboard/server.mjs";
+import { readDashboardHtml } from "./helpers/dashboard-html.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -541,7 +542,8 @@ test("Long-Task 4: PreInvocation silences TTL & cold-compact banners during mid-
     const midTurnRes = runHook(
       "hooks/pre-invocation.mjs",
       { conversationId: "lt-inv-mid", transcriptPath: toolLoopTranscript, invocationNum: 1 },
-      dbPath
+      dbPath,
+      { AGY_DART_CACHE_WATCH_INLINE_ALERTS: "1" }
     );
     assert.equal(midTurnRes.injectSteps, undefined, "Mid-turn tool loop must suppress TTL & cold-compact handoff banners");
 
@@ -549,7 +551,8 @@ test("Long-Task 4: PreInvocation silences TTL & cold-compact banners during mid-
     const entryRes = runHook(
       "hooks/pre-invocation.mjs",
       { conversationId: "lt-inv-entry", transcriptPath: toolLoopTranscript, invocationNum: 0 },
-      dbPath
+      dbPath,
+      { AGY_DART_CACHE_WATCH_INLINE_ALERTS: "1" }
     );
     assert.equal(entryRes.injectSteps?.length, 1);
     assert.equal(entryRes.injectSteps[0].systemMessage.systemMessage, "");
@@ -576,7 +579,8 @@ test("Long-Task 4: PreInvocation silences TTL & cold-compact banners during mid-
     const critMidRes = runHook(
       "hooks/pre-invocation.mjs",
       { conversationId: "lt-inv-crit", transcriptPath: critLoopTranscript, invocationNum: 3 },
-      dbPath
+      dbPath,
+      { AGY_DART_CACHE_WATCH_INLINE_ALERTS: "1" }
     );
     assert.equal(critMidRes.injectSteps?.length, 1);
     const critMd = critMidRes.injectSteps[0].systemMessage.metadata.user_markdown;
@@ -1076,7 +1080,7 @@ test("Audit Red-Team 7: Cross-session isolation in MCP (ctx_search scope:null, s
     }
 
     // 4. Frontend DOM & out-of-order polling/scope-switch race guards in sidecars/dashboard/index.html
-    const htmlSource = fs.readFileSync(path.join(ROOT, "sidecars", "dashboard", "index.html"), "utf8");
+    const htmlSource = readDashboardHtml();
     const scriptBlocks = [...htmlSource.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
     assert.ok(scriptBlocks.length >= 1, "index.html must contain main inline script");
     const mainUiScript = scriptBlocks[scriptBlocks.length - 1][1];

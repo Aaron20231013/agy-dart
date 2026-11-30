@@ -15,6 +15,7 @@ import {
   truncateUtf8Safe
 } from "../context/lib/handoff.js";
 import { evaluateCacheAlerts } from "../hooks/pre-invocation.mjs";
+import { fetchDashboardHtml } from "./helpers/dashboard-html.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -350,7 +351,7 @@ test("P1-7.3: Standalone Sidecar HTTP /api/handoff + /api/cache-diag (serverNowM
     });
 
     // Fetch HTML first to extract injected per-process CSRF token
-    const html = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+    const html = await fetchDashboardHtml(`http://127.0.0.1:${port}`);
     const token = html.match(/<meta name="agy-dart-token" content="([a-f0-9]+)">/i)?.[1];
     assert.ok(token, "Sidecar HTML must inject agy-dart-token meta");
     const authHeaders = { headers: { "X-Agy-Dart-Token": token } };
@@ -643,7 +644,7 @@ test("P1-7.4: PreInvocation proactive expiring TTL alert (deduped >=60k, silent 
     assert.ok(a1[0].includes("40s"), `Expected remaining seconds in alert: ${a1[0]}`);
     assert.ok(a1[0].includes("$"), `Expected USD re-prefill estimate in alert: ${a1[0]}`);
     assert.ok(a1[0].includes("Handoff Brief"), `Expected Handoff Brief mention: ${a1[0]}`);
-    assert.ok(a1[0].includes("`/compact`"), `Expected /compact mention: ${a1[0]}`);
+    assert.ok(a1[0].includes("/compact"), `Expected /compact mention: ${a1[0]}`);
     assert.equal(store.getTimedMeta("cache_alert:exp-sess-1:ttl_expiring_turn", ""), turn1Iso);
 
     // Same lastPlannerAt (even 15s later at 25s left): MUST NOT fire a second time!
@@ -669,7 +670,7 @@ test("P1-7.4: PreInvocation proactive expiring TTL alert (deduped >=60k, silent 
     const aExpired = evaluateCacheAlerts(expiredSameTurn, { sessionId: "exp-sess-1", store });
     assert.equal(aExpired.length, 1);
     assert.ok(aExpired[0].includes("Handoff Brief"));
-    assert.ok(aExpired[0].includes("`/compact`"));
+    assert.ok(aExpired[0].includes("/compact"));
     assert.ok(aExpired[0].includes("`ctx_resume`"));
 
     // New turn (new lastPlannerAt) entering expiring again fires once for the new episode
@@ -701,7 +702,7 @@ test("P1-7.4: PreInvocation proactive expiring TTL alert (deduped >=60k, silent 
     const critAlerts = evaluateCacheAlerts(critDiag, { sessionId: "crit-handoff-sess", store });
     assert.equal(critAlerts.length, 1);
     assert.ok(critAlerts[0].includes("Handoff Brief"));
-    assert.ok(critAlerts[0].includes("`/compact`"));
+    assert.ok(critAlerts[0].includes("/compact"));
     assert.ok(critAlerts[0].includes("`ctx_resume`"));
 
     store.close();
@@ -720,21 +721,23 @@ test("P1-7.4: PreInvocation proactive expiring TTL alert (deduped >=60k, silent 
     const live1 = runHook(
       "hooks/pre-invocation.mjs",
       { conversationId: "live-exp-conv", transcriptPath },
-      tmpDb
+      tmpDb,
+      { AGY_DART_CACHE_WATCH_INLINE_ALERTS: "1" }
     );
     assert.equal(live1.injectSteps?.length, 1);
     assert.equal(live1.injectSteps[0].systemMessage.systemMessage, "", "Must preserve zero-prefix-pollution systemMessage: ''");
     const userMd = live1.injectSteps[0].systemMessage.metadata?.user_markdown || "";
     assert.ok(userMd.includes("KV-cache expiring in"), `Unexpected user_markdown: ${userMd}`);
     assert.ok(userMd.includes("Handoff Brief"));
-    assert.ok(userMd.includes("`/compact`"));
+    assert.ok(userMd.includes("/compact"));
     assert.ok(userMd.includes("$"));
 
     // Second live invocation on unchanged transcript MUST NOT re-emit
     const live2 = runHook(
       "hooks/pre-invocation.mjs",
       { conversationId: "live-exp-conv", transcriptPath },
-      tmpDb
+      tmpDb,
+      { AGY_DART_CACHE_WATCH_INLINE_ALERTS: "1" }
     );
     assert.equal(live2.injectSteps, undefined);
   } finally {

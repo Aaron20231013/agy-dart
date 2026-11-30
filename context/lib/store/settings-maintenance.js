@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { getConfigSnapshot, getEffectiveConfig, parseUiLang } from "../config.js";
 import { readConversationParentId } from "../watchdog-lease.js";
 import {
@@ -11,11 +12,11 @@ import {
 } from "./schema.js";
 
 const STORE_HEADLESS_FINISH_RE = /\bWhen you are done,\s*call the finish tool with your result\./i;
-const STORE_PRIMARY_HOST_AGENT_RE = /^(?:antigravity|main|default|primary|chat|user|assistant|cascade)$/i;
+const STORE_PRIMARY_HOST_AGENT_RE = /^(?:antigravity|main|default|primary|chat|user|assistant|cascade|coordinator)$/i;
 const STORE_SUBAGENT_ROLE_RE =
-  /(?:^|[-_\s/])(?:sub[-_]?agent|worker|research(?:er)?|verifier|review(?:er)?|explor(?:er|e)|audit(?:or)?|investigat(?:or)?|browser|image[-_]?generator)(?:$|[-_\s/])|^(?:DeepCoder|DeepInvestigator)[A-Za-z0-9_-]*$/i;
+  /(?:^|[-_\s/])(?:sub[-_]?agent|worker|monitor|swarm|research(?:er)?|verifier|review(?:er)?|explor(?:er|e)|audit(?:or)?|investigat(?:or)?|browser|image[-_]?generator)(?:$|[-_\s/])|^(?:DeepCoder|DeepInvestigator)[A-Za-z0-9_-]*$/i;
 const STORE_SUBAGENT_GENESIS_RE =
-  /\[Message\]\s+timestamp=\S+\s+sender=[0-9a-f-]{8,}|<original_task>|<subagent_reminder>|\brunning as a subagent,\s*invoked by a caller agent\b/i;
+  /\[Message\]\s+timestamp=\S+\s+sender=[0-9a-f-]{8,}|<original_task>|<subagent_reminder>|\brunning as a subagent,\s*invoked by a caller agent\b|<swarm_(?:brief|board|assignment)>|\[Swarm\s+(?:Brief|Assignment|Worker)\b|\bYou are a swarm worker\b|\bswarm_monitor\s+SKILL\.md\b/i;
 
 function isSameStorePath(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
@@ -63,8 +64,10 @@ function resolveStoreCandidateTranscriptPath(cid, { transcriptPath = "", allowDe
   return "";
 }
 
-function inspectSummaryDbForSubagent(DatabaseSyncCtor, cid, { transcriptPath = "", allowDefaultDb = false } = {}) {
-  if (!DatabaseSyncCtor || !cid) return { isSubagent: false, killed: false, parentId: "", title: "" };
+const MAX_MAINTENANCE_SUMMARY_LOOKUPS = 500;
+const MAX_MAINTENANCE_SCAN_MS = 200;
+
+function collectSummaryDbCandidates({ transcriptPath = "", allowDefaultDb = false } = {}) {
   const candidates = [];
   if (typeof process.env.AGY_DART_SUMMARY_DB_PATH === "string" && process.env.AGY_DART_SUMMARY_DB_PATH.trim()) {
     candidates.push(path.resolve(process.env.AGY_DART_SUMMARY_DB_PATH.trim()));
@@ -90,59 +93,172 @@ function inspectSummaryDbForSubagent(DatabaseSyncCtor, cid, { transcriptPath = "
       candidates.push(path.join(home, ".gemini", "antigravity-cli", "conversation_summaries.db"));
     }
   }
+  const unique = [];
   const seen = new Set();
   for (const dbPath of candidates) {
     const key = process.platform === "win32" ? dbPath.toLowerCase() : dbPath;
     if (seen.has(key)) continue;
     seen.add(key);
-    let sdb = null;
+    unique.push(dbPath);
+  }
+  return unique;
+}
+
+const SUMMARY_READER_SELECTS = [
+  "SELECT title, parent_conversation_id, nesting_depth, agent_name, killed FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+  "SELECT title, parent_conversation_id, nesting_depth, agent_name FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+  "SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1"
+];
+
+function isSummaryMissingColumnError(err) {
+  return /no such column/i.test(String(err?.message || err || ""));
+}
+
+function querySummaryDbRow(sdb, cid, schemaState = null) {
+  let row = null;
+  let startTier = Number.isInteger(schemaState?.tier) ? schemaState.tier : 0;
+  let lastErr = null;
+  for (let i = startTier; i < SUMMARY_READER_SELECTS.length; i += 1) {
     try {
-      if (!fs.existsSync(dbPath)) continue;
-      sdb = new DatabaseSyncCtor(dbPath, { readOnly: true });
-      let row = null;
-      try {
-        row = sdb
-          .prepare(
-            "SELECT title, parent_conversation_id, nesting_depth, agent_name, killed FROM conversation_summaries WHERE conversation_id = ? LIMIT 1"
-          )
-          .get(cid);
-      } catch {
-        try {
-          row = sdb
-            .prepare(
-              "SELECT title, parent_conversation_id, nesting_depth, agent_name FROM conversation_summaries WHERE conversation_id = ? LIMIT 1"
-            )
-            .get(cid);
-        } catch {
-          row = sdb.prepare("SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1").get(cid);
-        }
-      }
-      const parentId = readConversationParentId(sdb, cid, row?.parent_conversation_id);
-      if (!row && !parentId) continue;
-      row ??= {};
-      const title = typeof row.title === "string" ? row.title.trim() : "";
-      const depth = Number(row.nesting_depth);
-      const agent = typeof row.agent_name === "string" ? row.agent_name.trim() : "";
-      const killed = Boolean(row.killed === true || (Number.isFinite(Number(row.killed)) && Number(row.killed) > 0));
-      const isSubagent = Boolean(
-        parentId ||
-          (Number.isFinite(depth) && depth > 0) ||
-          (agent &&
-            !STORE_PRIMARY_HOST_AGENT_RE.test(agent) &&
-            (agent.toLowerCase() === "self" || STORE_SUBAGENT_ROLE_RE.test(agent) || !title))
-      );
-      return { isSubagent, killed, parentId, title };
-    } catch {
-      // Fail-open
-    } finally {
-      if (sdb) {
-        try {
-          sdb.close();
-        } catch {}
+      row = sdb.prepare(SUMMARY_READER_SELECTS[i]).get(cid);
+      if (schemaState) schemaState.tier = i;
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (!isSummaryMissingColumnError(err)) {
+        throw err;
       }
     }
   }
-  return { isSubagent: false, killed: false, parentId: "", title: "" };
+  if (lastErr) throw lastErr;
+  const parentId = readConversationParentId(sdb, cid, row?.parent_conversation_id);
+  if (!row && !parentId) return null;
+  row ??= {};
+  const title = typeof row.title === "string" ? row.title.trim() : "";
+  const depth = Number(row.nesting_depth);
+  const agent = typeof row.agent_name === "string" ? row.agent_name.trim() : "";
+  const killed = Boolean(row.killed === true || (Number.isFinite(Number(row.killed)) && Number(row.killed) > 0));
+  const isSubagent = Boolean(
+    parentId ||
+      (Number.isFinite(depth) && depth > 0) ||
+      (agent &&
+        !STORE_PRIMARY_HOST_AGENT_RE.test(agent) &&
+        (agent.toLowerCase() === "self" || STORE_SUBAGENT_ROLE_RE.test(agent) || !title))
+  );
+  return { isSubagent, killed, parentId, title };
+}
+
+/**
+ * Scoped read-only reader that reuses open `conversation_summaries.db` handles and enforces
+ * bounded lookup/time budgets across large historical sweeps (`v2.35.0+` unlimited history).
+ */
+export function createSummaryDbReader(
+  DatabaseSyncCtor,
+  { allowDefaultDb = false, maxLookups = MAX_MAINTENANCE_SUMMARY_LOOKUPS, maxScanMs = MAX_MAINTENANCE_SCAN_MS } = {}
+) {
+  const handles = new Map();
+  const schemaStates = new Map();
+  const rowCache = new Map();
+  const startedAt = Date.now();
+  let lookups = 0;
+  let openCount = 0;
+
+  const remainingBudgetMs = () => Math.max(0, maxScanMs - (Date.now() - startedAt));
+
+  const getHandle = (dbPath) => {
+    const key = process.platform === "win32" ? dbPath.toLowerCase() : dbPath;
+    if (handles.has(key)) return handles.get(key);
+    const remMs = remainingBudgetMs();
+    if (remMs <= 0) return null;
+    const initTimeout = Math.max(10, Math.min(remMs, 25));
+    let sdb = null;
+    try {
+      if (fs.existsSync(dbPath)) {
+        try {
+          sdb = new DatabaseSyncCtor(dbPath, { readOnly: true, timeout: initTimeout });
+        } catch {
+          sdb = new DatabaseSyncCtor(dbPath, { readOnly: true });
+          try {
+            sdb.exec(`PRAGMA busy_timeout = ${initTimeout};`);
+          } catch {}
+        }
+        openCount += 1;
+      }
+    } catch {
+      sdb = null;
+    }
+    handles.set(key, sdb);
+    return sdb;
+  };
+
+  return {
+    get openCount() {
+      return openCount;
+    },
+    get lookupCount() {
+      return lookups;
+    },
+    isBudgetExhausted() {
+      return lookups >= maxLookups || Date.now() - startedAt >= maxScanMs;
+    },
+    lookup(cid, { transcriptPath = "" } = {}) {
+      if (!DatabaseSyncCtor || !cid) return { isSubagent: false, killed: false, parentId: "", title: "" };
+      const cacheKey = `${cid}\0${transcriptPath || ""}`;
+      if (rowCache.has(cacheKey)) return rowCache.get(cacheKey);
+      if (this.isBudgetExhausted()) {
+        return { isSubagent: false, killed: false, parentId: "", title: "", budgetExhausted: true };
+      }
+      lookups += 1;
+      let hadError = false;
+      const candidates = collectSummaryDbCandidates({ transcriptPath, allowDefaultDb });
+      for (const dbPath of candidates) {
+        const remMs = remainingBudgetMs();
+        if (remMs <= 0) {
+          return { isSubagent: false, killed: false, parentId: "", title: "", budgetExhausted: true };
+        }
+        const sdb = getHandle(dbPath);
+        if (!sdb) continue;
+        const key = process.platform === "win32" ? dbPath.toLowerCase() : dbPath;
+        let st = schemaStates.get(key);
+        if (!st) {
+          st = { tier: 0 };
+          schemaStates.set(key, st);
+        }
+        try {
+          const perQueryTimeout = Math.max(10, Math.min(remMs, 25));
+          try {
+            sdb.exec(`PRAGMA busy_timeout = ${perQueryTimeout};`);
+          } catch {}
+          const hit = querySummaryDbRow(sdb, cid, st);
+          if (hit) {
+            rowCache.set(cacheKey, hit);
+            return hit;
+          }
+        } catch {
+          // Fail-open without poisoning cache on transient lock/read errors
+          hadError = true;
+        }
+      }
+      const miss = { isSubagent: false, killed: false, parentId: "", title: "" };
+      if (!hadError) {
+        rowCache.set(cacheKey, miss);
+      }
+      return miss;
+    },
+    close() {
+      for (const sdb of handles.values()) {
+        if (sdb) {
+          try {
+            sdb.close();
+          } catch {}
+        }
+      }
+      handles.clear();
+      schemaStates.clear();
+      rowCache.clear();
+    }
+  };
 }
 
 function inspectTranscriptGenesisFileForSubagent(transcriptPath) {
@@ -216,6 +332,45 @@ function resolveModelColdFloorSec(modelStr) {
 
 export const STAR_PROMPT_META_KEY = "star_prompt";
 export const CACHE_AUDIT_PASSED_META_KEY = "cache_audit:passed_at";
+export const AUTO_UPDATE_INSTALL_META_KEY = "auto_update:install";
+export const AUTO_UPDATE_STATE_META_KEY = "auto_update:state";
+const AUTO_UPDATE_RELEASE_URL_PREFIX = "https://github.com/zou172866/Antigravity-agy-dart/releases/";
+
+export function normalizeAutoUpdateRuntimeState(raw) {
+  const defaults = {
+    lastAutoUpdatedVersion: "",
+    lastAutoUpdatedFrom: "",
+    lastAutoUpdatedAt: "",
+    lastAutoUpdatedUrl: "",
+    failedVersion: "",
+    failedReason: "",
+    failedAt: ""
+  };
+  let obj = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return { ...defaults };
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return { ...defaults };
+    }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return { ...defaults };
+  }
+  const norm = (v, maxLen = 64) => (typeof v === "string" ? v.trim().slice(0, maxLen) : "");
+  const rawUrl = norm(obj.lastAutoUpdatedUrl, 256);
+  return {
+    lastAutoUpdatedVersion: norm(obj.lastAutoUpdatedVersion, 32),
+    lastAutoUpdatedFrom: norm(obj.lastAutoUpdatedFrom, 32),
+    lastAutoUpdatedAt: norm(obj.lastAutoUpdatedAt, 64),
+    lastAutoUpdatedUrl: rawUrl.startsWith(AUTO_UPDATE_RELEASE_URL_PREFIX) ? rawUrl : "",
+    failedVersion: norm(obj.failedVersion, 32),
+    failedReason: norm(obj.failedReason, 64),
+    failedAt: norm(obj.failedAt, 64)
+  };
+}
 export const STAR_PROMPT_STATES = Object.freeze(["pending", "clicked", "dismissed", "copied_cli"]);
 export const STAR_PROMPT_TERMINAL_STATES = Object.freeze(["clicked", "dismissed", "copied_cli"]);
 export const STAR_PROMPT_MIN_SAVED_BYTES = 100 * 1024;
@@ -288,6 +443,114 @@ function sanitizeLeaseLinkId(raw) {
     return "";
   }
   return trimmed;
+}
+
+export const SESSION_WORKSPACE_PREFIX = "session_workspace:";
+const SESSION_WORKSPACE_MAX_ENTRIES = 32;
+const SESSION_WORKSPACE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_ACTIVE_WORKSPACE_MAX_AGE_MS = 10 * 60 * 1000;
+const SESSION_WORKSPACE_RESERVED_IDS = new Set([
+  "default",
+  "all",
+  "lifetime",
+  "app",
+  "__unbound__",
+  "unknown",
+  "none",
+  "null",
+  "undefined"
+]);
+const STORE_INSTALLED_PLUGIN_PATH_RE =
+  /\/(?:\.gemini\/(?:config|antigravity)\/plugins|\.agents\/plugins|\.t3\/userdata\/providers\/antigravity\/[^/]+\/(?:\.gemini\/config\/)?plugins)\/agy-dart(?:\/|$)/i;
+const STORE_SELF_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const STORE_IS_INSTALLED_PLUGIN_COPY = !fs.existsSync(path.join(STORE_SELF_PLUGIN_ROOT, ".git"));
+
+function normalizeStoreCompareDir(dirPath) {
+  let resolved = path.resolve(String(dirPath || ""));
+  try {
+    resolved = fs.realpathSync(resolved);
+  } catch {}
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+const STORE_SELF_PLUGIN_ROOT_NORM = normalizeStoreCompareDir(STORE_SELF_PLUGIN_ROOT);
+
+function isStoreSameOrSubDir(candidateNorm, parentNorm) {
+  if (!candidateNorm || !parentNorm) return false;
+  const rel = path.relative(parentNorm, candidateNorm);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !rel.startsWith("../") && !path.isAbsolute(rel))
+  );
+}
+
+function isStoreInsideInstalledPluginDir(candidateDir, pluginRootNorm = null) {
+  if (typeof candidateDir !== "string" || !candidateDir.trim()) return false;
+  const candNorm = normalizeStoreCompareDir(candidateDir);
+  const candPosix = candNorm.replace(/\\/g, "/");
+  if (STORE_INSTALLED_PLUGIN_PATH_RE.test(candPosix)) return true;
+  for (const envVar of [process.env.PLUGIN_ROOT, process.env.AGY_PLUGIN_ROOT]) {
+    if (typeof envVar === "string" && envVar.trim()) {
+      if (isStoreSameOrSubDir(candNorm, normalizeStoreCompareDir(envVar.trim()))) return true;
+    }
+  }
+  if (pluginRootNorm && isStoreSameOrSubDir(candNorm, pluginRootNorm)) return true;
+  if (STORE_IS_INSTALLED_PLUGIN_COPY && isStoreSameOrSubDir(candNorm, STORE_SELF_PLUGIN_ROOT_NORM)) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeSessionWorkspaceConvId(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) return "";
+  if (/[\x00-\x1f\x7f\\/]/.test(trimmed)) return "";
+  if (SESSION_WORKSPACE_RESERVED_IDS.has(trimmed.toLowerCase()) || /^workspace:/i.test(trimmed)) return "";
+  return trimmed;
+}
+
+function normalizeSafeSessionWorkspaceDir(rawDir, { pluginRootNorm = null } = {}) {
+  if (typeof rawDir !== "string") return null;
+  let s = rawDir.trim();
+  if (!s || /[\x00-\x1f\x7f]/.test(s)) return null;
+  if (/^file:\/\//i.test(s)) {
+    try {
+      s = fileURLToPath(s);
+    } catch {
+      return null;
+    }
+  }
+  if (s === "~") {
+    s = os.homedir();
+  } else if (s.startsWith("~/") || s.startsWith("~\\")) {
+    s = path.join(os.homedir(), s.slice(2));
+  }
+  if (/^[\\/]{2}/.test(s)) return null;
+  let abs;
+  try {
+    abs = path.resolve(s);
+    if (!fs.statSync(abs).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  let real = abs;
+  try {
+    real = fs.realpathSync(abs);
+  } catch {}
+  if (/^[\\/]{2}/.test(real)) return null;
+  if (path.parse(real).root === real) return null;
+  const norm = process.platform === "win32" ? real.toLowerCase() : real;
+  try {
+    const homeNorm = normalizeStoreCompareDir(os.homedir());
+    if (homeNorm && (norm === homeNorm || isStoreSameOrSubDir(homeNorm, norm))) return null;
+  } catch {}
+  try {
+    const tmpNorm = normalizeStoreCompareDir(os.tmpdir());
+    if (tmpNorm && (norm === tmpNorm || isStoreSameOrSubDir(tmpNorm, norm))) return null;
+  } catch {}
+  if (isStoreInsideInstalledPluginDir(real, pluginRootNorm)) return null;
+  return { dir: abs, canonicalKey: norm };
 }
 
 export class SettingsMaintenanceMethods {
@@ -788,6 +1051,120 @@ export class SettingsMaintenanceMethods {
     throw new Error(`Invalid purge scope: '${String(scope)}'`);
   }
 
+  /** Inspect SQLite file size, WAL size, and reclaimable freelist fragmentation */
+  getStorageHealth() {
+    this.open();
+    const stat = fs.existsSync(this.dbPath) ? fs.statSync(this.dbPath) : null;
+    const walPath = `${this.dbPath}-wal`;
+    const walStat = fs.existsSync(walPath) ? fs.statSync(walPath) : null;
+    let pageSize = 4096;
+    let pageCount = 0;
+    let freelistPages = 0;
+    try {
+      const psRow = this.db.prepare("PRAGMA page_size").get();
+      const pcRow = this.db.prepare("PRAGMA page_count").get();
+      const flRow = this.db.prepare("PRAGMA freelist_count").get();
+      pageSize = Number(psRow?.page_size ?? 4096) || 4096;
+      pageCount = Number(pcRow?.page_count ?? 0) || 0;
+      freelistPages = Number(flRow?.freelist_count ?? 0) || 0;
+    } catch {}
+    const dbSizeBytes = stat ? stat.size : pageCount * pageSize;
+    const walSizeBytes = walStat ? walStat.size : 0;
+    const logicalBytes = pageCount * pageSize;
+    const reclaimableBytes = freelistPages * pageSize;
+    const denom = Math.max(dbSizeBytes, logicalBytes);
+    const reclaimablePct = denom > 0 ? Number(((reclaimableBytes / denom) * 100).toFixed(1)) : 0;
+    const lastVacuumRaw = this.getMeta("last_vacuum_ts", null);
+    const lastVacuumTs =
+      lastVacuumRaw !== null && Number.isFinite(Number(lastVacuumRaw)) && Number(lastVacuumRaw) > 0
+        ? Math.floor(Number(lastVacuumRaw))
+        : 0;
+    return {
+      dbSizeBytes,
+      walSizeBytes,
+      pageSize,
+      pageCount,
+      freelistPages,
+      reclaimableBytes,
+      reclaimablePct,
+      lastVacuumTs,
+      lastVacuumAt: lastVacuumTs > 0 ? new Date(lastVacuumTs).toISOString() : null
+    };
+  }
+
+  /**
+   * Threshold-gated SQLite VACUUM + WAL truncate meant for background/idle execution
+   * (never blocks SessionStart). Fail-open on transient lock contention.
+   */
+  maybeAutoVacuum({
+    minReclaimableBytes = 4 * 1024 * 1024,
+    minReclaimablePct = 25,
+    cooldownMs = 24 * 3600 * 1000,
+    force = false
+  } = {}) {
+    try {
+      this.open();
+      const before = this.getStorageHealth();
+      const now = Date.now();
+      if (!force) {
+        if (cooldownMs > 0 && before.lastVacuumTs > 0 && now - before.lastVacuumTs < cooldownMs) {
+          return {
+            ok: true,
+            vacuumed: false,
+            reason: "cooldown",
+            bytesBefore: before.dbSizeBytes + before.walSizeBytes,
+            bytesAfter: before.dbSizeBytes + before.walSizeBytes,
+            reclaimedBytes: 0,
+            storageHealth: before
+          };
+        }
+        if (before.reclaimableBytes < minReclaimableBytes || before.reclaimablePct < minReclaimablePct) {
+          return {
+            ok: true,
+            vacuumed: false,
+            reason: "below_threshold",
+            bytesBefore: before.dbSizeBytes + before.walSizeBytes,
+            bytesAfter: before.dbSizeBytes + before.walSizeBytes,
+            reclaimedBytes: 0,
+            storageHealth: before
+          };
+        }
+      }
+      const bytesBefore = before.dbSizeBytes + before.walSizeBytes;
+      this.db.exec("VACUUM;");
+      try {
+        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } catch {}
+      this.setMeta("last_vacuum_ts", String(Date.now()));
+      const after = this.getStorageHealth();
+      const bytesAfter = after.dbSizeBytes + after.walSizeBytes;
+      return {
+        ok: true,
+        vacuumed: true,
+        reason: force ? "forced" : "threshold_met",
+        bytesBefore,
+        bytesAfter,
+        reclaimedBytes: Math.max(0, bytesBefore - bytesAfter),
+        storageHealth: after
+      };
+    } catch (err) {
+      let current = null;
+      try {
+        current = this.getStorageHealth();
+      } catch {}
+      return {
+        ok: false,
+        vacuumed: false,
+        reason: "busy_or_error",
+        error: String(err && err.message ? err.message : err),
+        bytesBefore: current ? current.dbSizeBytes + current.walSizeBytes : 0,
+        bytesAfter: current ? current.dbSizeBytes + current.walSizeBytes : 0,
+        reclaimedBytes: 0,
+        storageHealth: current
+      };
+    }
+  }
+
   /** Run diagnostic checks */
   doctor() {
     try {
@@ -801,16 +1178,19 @@ export class SettingsMaintenanceMethods {
       const snapsCheck = this.db.prepare("SELECT count(*) as cnt FROM file_snapshots").get();
       const outlineCheck = this.db.prepare("SELECT count(*) as cnt FROM outline_cache").get();
       const lastMaint = this.getMeta("last_maintenance_ts", null);
-      const stat = fs.existsSync(this.dbPath) ? fs.statSync(this.dbPath) : null;
-      const walPath = `${this.dbPath}-wal`;
-      const walStat = fs.existsSync(walPath) ? fs.statSync(walPath) : null;
+      const storageHealth = this.getStorageHealth();
 
       return {
         status: "HEALTHY",
         allOk: true,
         dbPath: this.dbPath,
-        dbSizeBytes: stat ? stat.size : 0,
-        walSizeBytes: walStat ? walStat.size : 0,
+        dbSizeBytes: storageHealth.dbSizeBytes,
+        walSizeBytes: storageHealth.walSizeBytes,
+        freelistPages: storageHealth.freelistPages,
+        reclaimableBytes: storageHealth.reclaimableBytes,
+        reclaimablePct: storageHealth.reclaimablePct,
+        lastVacuumAt: storageHealth.lastVacuumAt,
+        storageHealth,
         schemaVersion: versionRow ? versionRow.value : "unknown",
         totalChunksIndexed: ftsCheck ? ftsCheck.cnt : 0,
         totalSources: srcCheck ? srcCheck.cnt : 0,
@@ -845,6 +1225,39 @@ export class SettingsMaintenanceMethods {
         "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
       )
       .run(key, String(value));
+  }
+
+  /** Record a recent keepalive cold-miss circuit-breaker trip for a model profile (#1665/#1720) */
+  recordKeepaliveColdTrip(profileId, atMs = Date.now()) {
+    if (typeof profileId !== "string" || !/^[a-z0-9._-]{1,64}$/i.test(profileId)) {
+      return;
+    }
+    const ts = Number(atMs);
+    if (!Number.isFinite(ts) || ts <= 0) {
+      return;
+    }
+    this.setMeta(`keepalive_cold_trip:${profileId}`, String(Math.floor(ts)));
+  }
+
+  /** Return timestamp (ms) of a recent keepalive cold trip within windowMs, or null */
+  getRecentKeepaliveColdTrip(profileId, nowMs = Date.now(), windowMs = 15 * 60 * 1000) {
+    if (typeof profileId !== "string" || !/^[a-z0-9._-]{1,64}$/i.test(profileId)) {
+      return null;
+    }
+    const now = Number(nowMs);
+    const win = Number(windowMs);
+    if (!Number.isFinite(now) || now <= 0 || !Number.isFinite(win) || win < 0) {
+      return null;
+    }
+    const raw = this.getMeta(`keepalive_cold_trip:${profileId}`, null);
+    if (raw === null || raw === undefined || raw === "") {
+      return null;
+    }
+    const v = Number(raw);
+    if (!Number.isFinite(v) || v <= 0 || v > now) {
+      return null;
+    }
+    return now - v <= win ? v : null;
   }
 
   /** Delete a key from meta table */
@@ -917,6 +1330,376 @@ export class SettingsMaintenanceMethods {
     this.db.prepare("DELETE FROM meta WHERE key LIKE '%:session:app' OR key LIKE '%:session:default'").run();
   }
 
+  /** Record or refresh the workspace directory associated with a conversation */
+  recordSessionWorkspace(
+    conversationId,
+    workspaceDir,
+    { rootSessionId = "", active = true, isSubagent = undefined, source = "", nowMs = Date.now(), pluginRootNorm = null } = {}
+  ) {
+    const cid = sanitizeSessionWorkspaceConvId(conversationId);
+    if (!cid) return null;
+    const valid = normalizeSafeSessionWorkspaceDir(workspaceDir, { pluginRootNorm });
+    if (!valid) return null;
+    const ts = Number.isFinite(nowMs) ? Math.floor(nowMs) : Date.now();
+    const key = `${SESSION_WORKSPACE_PREFIX}${cid}`;
+    const cleanRoot = sanitizeSessionWorkspaceConvId(rootSessionId);
+    let existing = null;
+    try {
+      const raw = this.getMeta(key, null);
+      if (raw && raw.startsWith("{")) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") existing = parsed;
+      }
+    } catch {}
+    const entry = {
+      v: 1,
+      conversationId: cid,
+      rootSessionId: cleanRoot || existing?.rootSessionId || cid,
+      cwd: valid.dir,
+      active: Boolean(active),
+      isSubagent: typeof isSubagent === "boolean" ? isSubagent : Boolean(existing?.isSubagent),
+      updatedTs: ts,
+      source: typeof source === "string" ? source.trim().slice(0, 32) : ""
+    };
+    this.setMeta(key, JSON.stringify(entry));
+    try {
+      const rows = this.listMetaByPrefix(SESSION_WORKSPACE_PREFIX);
+      if (rows.length > SESSION_WORKSPACE_MAX_ENTRIES) {
+        const parsedRows = rows.map((row) => {
+          let rowTs = 0;
+          let rowActive = false;
+          try {
+            const p = JSON.parse(row.value);
+            if (p && typeof p === "object") {
+              rowTs = Number.isFinite(p.updatedTs) ? p.updatedTs : 0;
+              rowActive = Boolean(p.active);
+            }
+          } catch {}
+          return { key: row.key, updatedTs: rowTs, active: rowActive };
+        });
+        const cutoff = ts - SESSION_WORKSPACE_MAX_AGE_MS;
+        const toDelete = [];
+        const survivors = [];
+        for (const r of parsedRows) {
+          if (r.key !== key && (r.updatedTs <= 0 || r.updatedTs < cutoff)) {
+            toDelete.push(r.key);
+          } else {
+            survivors.push(r);
+          }
+        }
+        if (survivors.length > SESSION_WORKSPACE_MAX_ENTRIES) {
+          survivors.sort((a, b) => {
+            if (a.key === key) return 1;
+            if (b.key === key) return -1;
+            if (a.active !== b.active) return a.active ? 1 : -1;
+            return a.updatedTs - b.updatedTs;
+          });
+          const excess = survivors.length - SESSION_WORKSPACE_MAX_ENTRIES;
+          for (let i = 0; i < excess; i++) {
+            if (survivors[i].key !== key) toDelete.push(survivors[i].key);
+          }
+        }
+        for (const dk of toDelete) {
+          this.deleteMeta(dk);
+        }
+      }
+    } catch {}
+    return entry;
+  }
+
+  /** Mark a conversation's session_workspace entry idle while retaining its cwd for named lookup */
+  markSessionWorkspaceIdle(conversationId, { nowMs = Date.now(), source = "Stop" } = {}) {
+    const cid = sanitizeSessionWorkspaceConvId(conversationId);
+    if (!cid) return false;
+    const key = `${SESSION_WORKSPACE_PREFIX}${cid}`;
+    let existing = null;
+    try {
+      const raw = this.getMeta(key, null);
+      if (!raw || !raw.startsWith("{")) return false;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return false;
+      existing = parsed;
+    } catch {
+      return false;
+    }
+    if (existing.active === false) return false;
+    const ts = Number.isFinite(nowMs) ? Math.floor(nowMs) : Date.now();
+    const updated = {
+      ...existing,
+      active: false,
+      updatedTs: Math.max(ts, Number.isFinite(existing.updatedTs) ? existing.updatedTs : 0),
+      source: typeof source === "string" ? source.trim().slice(0, 32) : "Stop"
+    };
+    this.setMeta(key, JSON.stringify(updated));
+    return true;
+  }
+
+  /** Resolve a validated workspace directory for one or more explicit conversation/session IDs */
+  resolveSessionWorkspace(sessionIds = [], { pluginRootNorm = null } = {}) {
+    const list = Array.isArray(sessionIds) ? sessionIds : [sessionIds];
+    const candidates = [];
+    const seen = new Set();
+    const pushId = (raw) => {
+      const cid = sanitizeSessionWorkspaceConvId(raw);
+      if (cid && !seen.has(cid)) {
+        seen.add(cid);
+        candidates.push(cid);
+      }
+    };
+    for (const id of list) {
+      pushId(id);
+      const cid = sanitizeSessionWorkspaceConvId(id);
+      if (cid && typeof this.resolveRootSessionId === "function") {
+        try {
+          pushId(this.resolveRootSessionId(cid));
+        } catch {}
+      }
+    }
+    if (candidates.length === 0) return "";
+    for (const cid of candidates) {
+      try {
+        const raw = this.getMeta(`${SESSION_WORKSPACE_PREFIX}${cid}`, null);
+        if (raw && raw.startsWith("{")) {
+          const parsed = JSON.parse(raw);
+          const valid = normalizeSafeSessionWorkspaceDir(parsed?.cwd, { pluginRootNorm });
+          if (valid) return valid.dir;
+        }
+      } catch {}
+    }
+    for (const cid of candidates) {
+      try {
+        const raw = this.getMeta(`watchdog_lease:${cid}`, null);
+        if (raw && raw.startsWith("{")) {
+          const parsed = JSON.parse(raw);
+          const valid = normalizeSafeSessionWorkspaceDir(parsed?.cwd, { pluginRootNorm });
+          if (valid) return valid.dir;
+        }
+      } catch {}
+    }
+    for (const cid of candidates) {
+      try {
+        this.open();
+        const row = this.db
+          .prepare("SELECT worktree FROM session_checkpoints WHERE session_id = ? AND worktree != '' LIMIT 1")
+          .get(cid);
+        const valid = normalizeSafeSessionWorkspaceDir(row?.worktree, { pluginRootNorm });
+        if (valid) return valid.dir;
+      } catch {}
+    }
+    return "";
+  }
+
+  /** Collect currently active (non-IDLE, fresh) conversation workspace records with primary/subagent classification */
+  _collectActiveWorkspaceRecords({
+    maxAgeMs = DEFAULT_ACTIVE_WORKSPACE_MAX_AGE_MS,
+    nowMs = Date.now()
+  } = {}) {
+    const now = Number.isFinite(nowMs) ? Math.floor(nowMs) : Date.now();
+    const ttl = Number.isFinite(maxAgeMs) && maxAgeMs > 0 ? Math.floor(maxAgeMs) : DEFAULT_ACTIVE_WORKSPACE_MAX_AGE_MS;
+    const perConv = new Map();
+
+    try {
+      const swRows = this.listMetaByPrefix(SESSION_WORKSPACE_PREFIX);
+      for (const row of swRows) {
+        const cid = sanitizeSessionWorkspaceConvId(row.key.slice(SESSION_WORKSPACE_PREFIX.length));
+        if (!cid || typeof row.value !== "string" || !row.value.startsWith("{")) continue;
+        try {
+          const parsed = JSON.parse(row.value);
+          if (!parsed || typeof parsed !== "object") continue;
+          const updatedTs = Number.isFinite(parsed.updatedTs) ? parsed.updatedTs : 0;
+          perConv.set(cid, {
+            swActive: Boolean(parsed.active),
+            swTs: updatedTs,
+            swCwd: typeof parsed.cwd === "string" ? parsed.cwd : "",
+            swIsSubagent: Boolean(parsed.isSubagent),
+            swRootSessionId: sanitizeSessionWorkspaceConvId(parsed.rootSessionId),
+            wlActive: null,
+            wlTs: 0,
+            wlCwd: "",
+            wlIsSubagent: false,
+            wlRootSessionId: "",
+            wlParentConvId: ""
+          });
+        } catch {}
+      }
+    } catch {}
+
+    try {
+      const wlRows = this.listMetaByPrefix("watchdog_lease:");
+      for (const row of wlRows) {
+        const cid = sanitizeSessionWorkspaceConvId(row.key.slice("watchdog_lease:".length));
+        if (!cid || typeof row.value !== "string" || !row.value.startsWith("{")) continue;
+        try {
+          const parsed = JSON.parse(row.value);
+          if (!parsed || typeof parsed !== "object") continue;
+          if (parsed.isKeepaliveTurn === true || parsed.subphase === "ttl_keepalive") continue;
+          const phase = typeof parsed.phase === "string" ? parsed.phase.toUpperCase() : "IDLE";
+          const wlTs = Math.max(
+            Number.isFinite(parsed.updatedTs) ? parsed.updatedTs : 0,
+            Number.isFinite(parsed.lastHeartbeatTs) ? parsed.lastHeartbeatTs : 0
+          );
+          const wlActive = phase !== "IDLE";
+          const wlCwd = typeof parsed.cwd === "string" ? parsed.cwd : "";
+          const wlIsSubagent = Boolean(parsed.isSubagent);
+          const wlRootSessionId = sanitizeSessionWorkspaceConvId(
+            parsed.rootConversationId || parsed.rootSessionId || ""
+          );
+          const wlParentConvId = sanitizeSessionWorkspaceConvId(parsed.parentConversationId || "");
+          const existing = perConv.get(cid);
+          if (existing) {
+            existing.wlActive = wlActive;
+            existing.wlTs = wlTs;
+            existing.wlCwd = wlCwd;
+            existing.wlIsSubagent = wlIsSubagent;
+            existing.wlRootSessionId = wlRootSessionId;
+            existing.wlParentConvId = wlParentConvId;
+          } else {
+            perConv.set(cid, {
+              swActive: null,
+              swTs: 0,
+              swCwd: "",
+              swIsSubagent: false,
+              swRootSessionId: "",
+              wlActive,
+              wlTs,
+              wlCwd,
+              wlIsSubagent,
+              wlRootSessionId,
+              wlParentConvId
+            });
+          }
+        } catch {}
+      }
+    } catch {}
+
+    const activeRecords = [];
+    for (const [cid, rec] of perConv.entries()) {
+      let effectiveActive = false;
+      let effectiveTs = 0;
+      let effectiveCwd = "";
+
+      if (rec.swActive !== null && rec.wlActive !== null) {
+        if (rec.swTs > rec.wlTs) {
+          effectiveActive = rec.swActive;
+          effectiveTs = rec.swTs;
+          effectiveCwd = rec.swCwd || rec.wlCwd;
+        } else if (rec.wlTs > rec.swTs) {
+          effectiveActive = rec.wlActive;
+          effectiveTs = rec.wlTs;
+          effectiveCwd = rec.wlCwd || rec.swCwd;
+        } else {
+          // On exact timestamp tie, IDLE / inactive wins so Stop cannot be shadowed.
+          effectiveActive = rec.swActive && rec.wlActive;
+          effectiveTs = rec.swTs;
+          effectiveCwd = rec.swCwd || rec.wlCwd;
+        }
+      } else if (rec.swActive !== null) {
+        effectiveActive = rec.swActive;
+        effectiveTs = rec.swTs;
+        effectiveCwd = rec.swCwd;
+      } else if (rec.wlActive !== null) {
+        effectiveActive = rec.wlActive;
+        effectiveTs = rec.wlTs;
+        effectiveCwd = rec.wlCwd;
+      }
+
+      if (!effectiveActive || effectiveTs <= 0) continue;
+      if (now - effectiveTs > ttl || effectiveTs - now > 60_000) continue;
+
+      const isSubagent = Boolean(
+        rec.swIsSubagent ||
+          rec.wlIsSubagent ||
+          (rec.swRootSessionId && rec.swRootSessionId !== cid) ||
+          (rec.wlRootSessionId && rec.wlRootSessionId !== cid) ||
+          (rec.wlParentConvId && rec.wlParentConvId !== cid)
+      );
+      activeRecords.push({ cid, cwd: effectiveCwd, ts: effectiveTs, isSubagent });
+    }
+    return activeRecords;
+  }
+
+  /** Return true when another fresh, non-subagent conversation is currently active */
+  hasOtherActivePrimarySession(
+    excludeConvId = "",
+    { maxAgeMs = DEFAULT_ACTIVE_WORKSPACE_MAX_AGE_MS, nowMs = Date.now() } = {}
+  ) {
+    const cleanExclude = sanitizeSessionWorkspaceConvId(excludeConvId);
+    const activeRecords = this._collectActiveWorkspaceRecords({ maxAgeMs, nowMs });
+    return activeRecords.some((rec) => !rec.isSubagent && (!cleanExclude || rec.cid !== cleanExclude));
+  }
+
+  /**
+   * Return the unique active primary root session ID working in `workspaceDir`,
+   * or "" if zero or multiple distinct primary sessions share that workspace.
+   */
+  resolveUniqueActivePrimarySessionForWorkspace(
+    workspaceDir,
+    { maxAgeMs = DEFAULT_ACTIVE_WORKSPACE_MAX_AGE_MS, nowMs = Date.now(), pluginRootNorm = null } = {}
+  ) {
+    const target = normalizeSafeSessionWorkspaceDir(workspaceDir, { pluginRootNorm });
+    if (!target) return "";
+    const activeRecords = this._collectActiveWorkspaceRecords({ maxAgeMs, nowMs });
+    const exactPrimaryRootIds = new Set();
+    const exactAnyRootIds = new Set();
+    const parentAnyRootIds = new Set();
+    for (const rec of activeRecords) {
+      const valid = normalizeSafeSessionWorkspaceDir(rec.cwd, { pluginRootNorm });
+      if (!valid) continue;
+      const rootSid =
+        typeof this.resolveRootSessionId === "function" ? this.resolveRootSessionId(rec.cid) : rec.cid;
+      if (!rootSid) continue;
+      if (valid.canonicalKey === target.canonicalKey) {
+        exactAnyRootIds.add(rootSid);
+        if (!rec.isSubagent) exactPrimaryRootIds.add(rootSid);
+      } else if (isStoreSameOrSubDir(target.canonicalKey, valid.canonicalKey)) {
+        parentAnyRootIds.add(rootSid);
+      }
+    }
+    if (exactPrimaryRootIds.size === 1 && exactAnyRootIds.size === 1) {
+      return [...exactPrimaryRootIds][0];
+    }
+    if (exactAnyRootIds.size === 0 && parentAnyRootIds.size === 1) {
+      return [...parentAnyRootIds][0];
+    }
+    return "";
+  }
+
+  /**
+   * Resolve a workspace directory ONLY when currently active (non-IDLE, fresh)
+   * conversations unanimously point to a single unique workspace.
+   * Prefers primary (non-subagent/non-swarm-worker) sessions so Swarm share/branch
+   * worktrees never make the coordinator's active workspace look ambiguous.
+   * Returns { status: "unique" | "ambiguous" | "none", dir, dirs }.
+   */
+  resolveUniqueActiveWorkspace({
+    maxAgeMs = DEFAULT_ACTIVE_WORKSPACE_MAX_AGE_MS,
+    nowMs = Date.now(),
+    pluginRootNorm = null
+  } = {}) {
+    const activeRecords = this._collectActiveWorkspaceRecords({ maxAgeMs, nowMs });
+    const primaryDirs = new Map();
+    const subagentDirs = new Map();
+
+    for (const rec of activeRecords) {
+      const valid = normalizeSafeSessionWorkspaceDir(rec.cwd, { pluginRootNorm });
+      if (!valid) continue;
+      const targetMap = rec.isSubagent ? subagentDirs : primaryDirs;
+      if (!targetMap.has(valid.canonicalKey)) {
+        targetMap.set(valid.canonicalKey, valid.dir);
+      }
+    }
+
+    const chosenDirs = primaryDirs.size > 0 ? primaryDirs : subagentDirs;
+    const dirs = [...chosenDirs.values()];
+    if (dirs.length === 1) {
+      return { status: "unique", dir: dirs[0], dirs };
+    }
+    if (dirs.length > 1) {
+      return { status: "ambiguous", dir: "", dirs };
+    }
+    return { status: "none", dir: "", dirs: [] };
+  }
+
   /** Check if a session or conversation has an explicit cutoff override */
   hasCutoffOverride(sessionId) {
     if (!sessionId || sessionId === "all" || sessionId === "lifetime") return false;
@@ -932,17 +1715,28 @@ export class SettingsMaintenanceMethods {
       const parsed = parseInt(raw, 10);
       return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
     };
+    const isGlobalScope = !sessionId || sessionId === "all" || sessionId === "lifetime";
     // 1. Session/Conversation override
-    if (sessionId && sessionId !== "all" && sessionId !== "lifetime") {
+    if (!isGlobalScope) {
       const sessionCutoff = parseMetaCutoff(this.getMeta(`cutoff:session:${sessionId}`));
       if (sessionCutoff !== null) {
-        return { cutoffBytes: sessionCutoff, source: "sqlite:session" };
+        return {
+          cutoffBytes: sessionCutoff,
+          source: "sqlite:session",
+          savedCutoffBytes: sessionCutoff,
+          overriddenBy: null
+        };
       }
       // If checking a conversation, fall back to the app session cutoff if set
       if (sessionId !== "app") {
         const appCutoff = parseMetaCutoff(this.getMeta("cutoff:session:app"));
         if (appCutoff !== null) {
-          return { cutoffBytes: appCutoff, source: "sqlite:app" };
+          return {
+            cutoffBytes: appCutoff,
+            source: "sqlite:app",
+            savedCutoffBytes: appCutoff,
+            overriddenBy: null
+          };
         }
       }
     }
@@ -951,9 +1745,13 @@ export class SettingsMaintenanceMethods {
     const cfgSnap = getConfigSnapshot();
     const cfgMaxRead = cfgSnap.values.maxReadBytes;
     if (cfgMaxRead !== null && cfgMaxRead !== undefined && Number.isFinite(Number(cfgMaxRead))) {
+      const effSource = cfgSnap.sources.maxReadBytes === "env" ? "env" : "config";
+      const savedGlobalCutoff = parseMetaCutoff(this.getMeta("cutoff:global"));
       return {
         cutoffBytes: Math.max(0, Math.floor(Number(cfgMaxRead))),
-        source: cfgSnap.sources.maxReadBytes === "env" ? "env" : "config"
+        source: effSource,
+        savedCutoffBytes: isGlobalScope ? savedGlobalCutoff : null,
+        overriddenBy: isGlobalScope ? effSource : null
       };
     }
 
@@ -963,12 +1761,14 @@ export class SettingsMaintenanceMethods {
       const metaSrc = this.getMeta("cutoff:source", null);
       return {
         cutoffBytes: globalCutoff,
-        source: metaSrc === "installer_default" ? "sqlite:installer_default" : "sqlite:user"
+        source: metaSrc === "installer_default" ? "sqlite:installer_default" : "sqlite:user",
+        savedCutoffBytes: globalCutoff,
+        overriddenBy: null
       };
     }
 
     // 4. Default 45 KiB (46,080 B — aligns with Antigravity read_file host cap & <= 800-line window)
-    return { cutoffBytes: DEFAULT_CUTOFF_BYTES, source: "default" };
+    return { cutoffBytes: DEFAULT_CUTOFF_BYTES, source: "default", savedCutoffBytes: null, overriddenBy: null };
   }
 
   /** Get active cutoff in bytes (0 = none/disabled) */
@@ -1387,6 +2187,99 @@ export class SettingsMaintenanceMethods {
     return boolVal;
   }
 
+  /**
+   * Unified effective-value + override-source snapshot for core dashboard settings:
+   * cutoff, cliFilter, readDedup, watchdog, and ttlKeepalive.
+   */
+  getCoreSettingsInfo(sessionId = null) {
+    this.open();
+    const snap = getConfigSnapshot();
+    const cutoff = this.getCutoffInfo(sessionId);
+
+    const resolveScopedBoolMeta = (prefix) => {
+      if (sessionId && sessionId !== "all" && sessionId !== "lifetime") {
+        const sVal = this.getMeta(`${prefix}:session:${sessionId}`);
+        if (sVal !== null) return { saved: sVal !== "false" && sVal !== "0", scope: sessionId === "app" ? "app" : "conversation" };
+        if (sessionId !== "app") {
+          const aVal = this.getMeta(`${prefix}:session:app`);
+          if (aVal !== null) return { saved: aVal !== "false" && aVal !== "0", scope: "app" };
+        }
+      }
+      const gVal = this.getMeta(`${prefix}:global`);
+      if (gVal !== null) return { saved: gVal !== "false" && gVal !== "0", scope: "global" };
+      return { saved: null, scope: null };
+    };
+
+    const buildToggleInfo = (cfgKey, metaPrefix, effectiveBool) => {
+      const cfgDisabled = snap.values[cfgKey] === false;
+      const cfgSource = snap.sources[cfgKey] || "default";
+      const meta = resolveScopedBoolMeta(metaPrefix);
+      if (cfgDisabled && (cfgSource === "env" || cfgSource === "config")) {
+        return {
+          effective: false,
+          saved: meta.saved,
+          effectiveSource: cfgSource,
+          overriddenBy: cfgSource,
+          scope: meta.scope
+        };
+      }
+      if (meta.saved !== null) {
+        return {
+          effective: effectiveBool,
+          saved: meta.saved,
+          effectiveSource: `sqlite:${meta.scope}`,
+          overriddenBy: null,
+          scope: meta.scope
+        };
+      }
+      return {
+        effective: effectiveBool,
+        saved: null,
+        effectiveSource: cfgSource,
+        overriddenBy: null,
+        scope: null
+      };
+    };
+
+    const cliFilter = buildToggleInfo("cliFilter", "cli_filter", this.isCliFilterEnabled(sessionId));
+    const readDedup = buildToggleInfo("readDedup", "read_dedup", this.isReadDedupEnabled(sessionId));
+
+    const wdRaw = this.getMeta("watchdog:enabled", null);
+    const wdSaved = wdRaw !== null ? wdRaw !== "false" && wdRaw !== "0" : null;
+    const wdEffective = this.isWatchdogEnabled();
+    const wdEnvLocked = snap.sources.stallWatchdog === "env";
+    const watchdog = {
+      effective: wdEffective,
+      saved: wdSaved,
+      effectiveSource: wdEnvLocked ? "env" : wdSaved !== null ? "sqlite:user" : snap.sources.stallWatchdog || "default",
+      overriddenBy: wdEnvLocked ? "env" : null
+    };
+
+    const kaRaw = this.getMeta("cache:ttl_keepalive_global_max_count", null);
+    const kaSavedMax =
+      kaRaw !== null && kaRaw !== "" && Number.isFinite(Number(kaRaw)) ? Math.max(0, Math.floor(Number(kaRaw))) : null;
+    const kaEffectiveMax = this.getGlobalTtlKeepaliveMaxCount();
+    const kaEnvLocked =
+      (snap.sources.ttlKeepalive === "env" && snap.values.ttlKeepalive === false) ||
+      snap.sources.ttlKeepaliveMaxCount === "env" ||
+      (snap.sources.ttlKeepalive === "env" && snap.values.ttlKeepalive === true && kaSavedMax === 0);
+    const ttlKeepalive = {
+      effective: kaEffectiveMax >= 1,
+      effectiveMaxCount: kaEffectiveMax,
+      savedMaxCount: kaSavedMax,
+      effectiveSource: kaEnvLocked
+        ? "env"
+        : kaSavedMax !== null
+          ? "sqlite:user"
+          : snap.sources.ttlKeepalive !== "default"
+            ? snap.sources.ttlKeepalive
+            : snap.sources.ttlKeepaliveMaxCount || "default",
+      overriddenBy: kaEnvLocked ? "env" : null
+    };
+
+    return { cutoff, cliFilter, readDedup, watchdog, ttlKeepalive };
+  }
+
   /** Check if opt-in desktop stall notifications are enabled (default OFF; env > sqlite toggle > config) */
   isWatchdogDesktopNotifyEnabled() {
     const snap = getConfigSnapshot();
@@ -1429,6 +2322,66 @@ export class SettingsMaintenanceMethods {
     const boolVal = Boolean(enabled && enabled !== "false" && enabled !== "0");
     this.setMeta("cache:ttl_desktop_notify", boolVal ? "true" : "false");
     return boolVal;
+  }
+
+  /** Inspect effective opt-in silent auto-update install setting and its source (default OFF; env > sqlite > config) */
+  getAutoUpdateInstallInfo(env = process.env) {
+    const snap = getConfigSnapshot({ env });
+    if (snap.values.autoUpdateCheck === false) {
+      return { enabled: false, source: snap.sources.autoUpdateCheck === "env" ? "env" : "config" };
+    }
+    if (snap.sources.autoUpdateInstall === "env") {
+      return { enabled: Boolean(snap.values.autoUpdateInstall), source: "env" };
+    }
+    this.open();
+    const raw = this.getMeta(AUTO_UPDATE_INSTALL_META_KEY, null);
+    if (raw !== null) {
+      return { enabled: raw === "true" || raw === "1", source: "sqlite" };
+    }
+    return {
+      enabled: Boolean(snap.values.autoUpdateInstall),
+      source: snap.sources.autoUpdateInstall || "default"
+    };
+  }
+
+  /** Check if opt-in silent auto-update install is enabled (default OFF; env > sqlite > config) */
+  isAutoUpdateInstallEnabled(env = process.env) {
+    return this.getAutoUpdateInstallInfo(env).enabled;
+  }
+
+  /** Enable or disable opt-in silent auto-update install in SQLite meta */
+  setAutoUpdateInstallEnabled(enabled) {
+    this.open();
+    const boolVal = Boolean(enabled && enabled !== "false" && enabled !== "0");
+    this.setMeta(AUTO_UPDATE_INSTALL_META_KEY, boolVal ? "true" : "false");
+    return boolVal;
+  }
+
+  /** Read normalized silent auto-update runtime state (circuit breaker + post-update notice) */
+  getAutoUpdateRuntimeState() {
+    this.open();
+    return normalizeAutoUpdateRuntimeState(this.getMeta(AUTO_UPDATE_STATE_META_KEY, null));
+  }
+
+  /** Merge and persist silent auto-update runtime state in SQLite meta */
+  setAutoUpdateRuntimeState(patch = {}) {
+    this.open();
+    const next = normalizeAutoUpdateRuntimeState({
+      ...this.getAutoUpdateRuntimeState(),
+      ...(patch && typeof patch === "object" && !Array.isArray(patch) ? patch : {})
+    });
+    this.setMeta(AUTO_UPDATE_STATE_META_KEY, JSON.stringify(next));
+    return next;
+  }
+
+  /** Clear one-time post-auto-update notice after user acknowledgement */
+  clearAutoUpdateNotice() {
+    return this.setAutoUpdateRuntimeState({
+      lastAutoUpdatedVersion: "",
+      lastAutoUpdatedFrom: "",
+      lastAutoUpdatedAt: "",
+      lastAutoUpdatedUrl: ""
+    });
   }
 
   /** Return last remembered non-zero global keepalive max count (1..20, fallback 1) */
@@ -1545,6 +2498,78 @@ export class SettingsMaintenanceMethods {
     return clamped;
   }
 
+  _normalizeKeepaliveIntervalSec(raw) {
+    if (raw === null || raw === undefined || typeof raw === "boolean" || typeof raw === "object") return null;
+    if (typeof raw === "string") {
+      const s = raw.trim().toLowerCase();
+      if (!s) return null;
+      if (s === "0" || s === "auto" || s === "adaptive" || s === "dynamic") return 0;
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return null;
+    const floored = Math.floor(n);
+    if (floored === 0) return 0;
+    if (floored < 60) return null;
+    return Math.min(3600, floored);
+  }
+
+  /** True iff global keepalive interval (0=auto or 60..3600s) has been explicitly persisted in SQLite meta */
+  hasExplicitGlobalTtlKeepaliveIntervalSec() {
+    this.open();
+    const raw = this.getMeta("cache:ttl_keepalive_global_interval_sec", null);
+    if (raw === null || raw === "") return false;
+    return this._normalizeKeepaliveIntervalSec(raw) !== null;
+  }
+
+  /** Resolve global default keepalive interval seconds (0=adaptive auto, 60..3600=fixed seconds; env > sqlite > config) */
+  getGlobalTtlKeepaliveIntervalSec() {
+    const snap = getConfigSnapshot();
+    if (snap.sources.ttlKeepaliveIntervalSec === "env") {
+      return this._normalizeKeepaliveIntervalSec(snap.values.ttlKeepaliveIntervalSec) ?? 0;
+    }
+    this.open();
+    const raw = this.getMeta("cache:ttl_keepalive_global_interval_sec", null);
+    if (raw !== null && raw !== "") {
+      const parsed = this._normalizeKeepaliveIntervalSec(raw);
+      if (parsed !== null) return parsed;
+    }
+    return this._normalizeKeepaliveIntervalSec(snap.values.ttlKeepaliveIntervalSec) ?? 0;
+  }
+
+  /** Persist global default keepalive interval seconds (0=adaptive auto, 60..3600=fixed seconds) in SQLite meta */
+  setGlobalTtlKeepaliveIntervalSec(intervalSec) {
+    this.open();
+    const norm = this._normalizeKeepaliveIntervalSec(intervalSec);
+    const clamped = norm !== null ? norm : 0;
+    this.setMeta("cache:ttl_keepalive_global_interval_sec", String(clamped));
+    return clamped;
+  }
+
+  /** Resolve effective keepalive interval seconds for a conversation (per-conv > env > global sqlite > config > 0) */
+  getTtlKeepaliveIntervalSec(conversationId = null) {
+    const cleanId = this._sanitizeKeepaliveConvId(conversationId);
+    if (cleanId) {
+      const st = this.getTtlKeepaliveState(cleanId);
+      if (st.intervalSec !== null && st.intervalSec !== undefined) {
+        return st.intervalSec;
+      }
+    }
+    return this.getGlobalTtlKeepaliveIntervalSec();
+  }
+
+  /** Persist per-conversation keepalive interval override (0=auto, 60..3600=fixed, null=follow global) */
+  setTtlKeepaliveIntervalSec(intervalSec, conversationId = null) {
+    const targetId = this._sanitizeKeepaliveConvId(conversationId) || "__unbound__";
+    if (intervalSec === null) {
+      this.setTtlKeepaliveState(targetId, { intervalSec: null });
+      return this.getGlobalTtlKeepaliveIntervalSec();
+    }
+    const norm = this._normalizeKeepaliveIntervalSec(intervalSec);
+    const effective = norm !== null ? norm : 0;
+    this.setTtlKeepaliveState(targetId, { intervalSec: effective });
+    return effective;
+  }
+
   /** Read smoothed keepalive send->PreInvocation delivery latency in ms (0..20000; 0 = uncalibrated) */
   getTtlKeepaliveDeliveryMs() {
     this.open();
@@ -1622,55 +2647,59 @@ export class SettingsMaintenanceMethods {
             isSameStorePath(this.dbPath, path.join(os.homedir(), ".agy-dart", "context.db")))
       );
       const DatabaseSyncCtor = this.db?.constructor || null;
-      const rows = this.db
-        .prepare("SELECT key, value FROM meta WHERE key LIKE 'cache:ttl_keepalive_state:%'")
-        .all();
-      for (const row of rows || []) {
-        if (!row || typeof row.key !== "string" || row.key.endsWith(":__unbound__")) continue;
-        if (typeof row.value !== "string") continue;
-        const cid = this._sanitizeKeepaliveConvId(row.key.slice("cache:ttl_keepalive_state:".length));
-        if (!cid) continue;
-        try {
-          const parsed = JSON.parse(row.value);
-          const explicitlyOn =
-            parsed &&
-            (parsed.enabled === true ||
-              (isGlobalOff &&
-                parsed.enabled !== false &&
-                parsed.maxCount !== null &&
-                parsed.maxCount !== undefined &&
-                parsed.maxCount !== "" &&
-                typeof parsed.maxCount !== "boolean" &&
-                Number.isFinite(Number(parsed.maxCount)) &&
-                Number(parsed.maxCount) >= 1));
-          if (!explicitlyOn) continue;
-          const leaseRaw = this.getMeta(`watchdog_lease:${cid}`, null);
-          let leaseObj = null;
-          if (leaseRaw && typeof leaseRaw === "string") {
-            leaseObj = JSON.parse(leaseRaw);
-            if (
-              leaseObj &&
-              (leaseObj.isSubagent === true ||
-                (leaseObj.parentConversationId && leaseObj.parentConversationId !== cid) ||
-                (leaseObj.rootSessionId && leaseObj.rootSessionId !== cid))
-            ) {
-              continue;
+      const summaryReader = DatabaseSyncCtor
+        ? createSummaryDbReader(DatabaseSyncCtor, { allowDefaultDb: allowDefaultSummaryDb })
+        : null;
+      try {
+        const rows = this.db
+          .prepare("SELECT key, value FROM meta WHERE key LIKE 'cache:ttl_keepalive_state:%'")
+          .all();
+        for (const row of rows || []) {
+          if (!row || typeof row.key !== "string" || row.key.endsWith(":__unbound__")) continue;
+          if (typeof row.value !== "string") continue;
+          const cid = this._sanitizeKeepaliveConvId(row.key.slice("cache:ttl_keepalive_state:".length));
+          if (!cid) continue;
+          try {
+            const parsed = JSON.parse(row.value);
+            const explicitlyOn =
+              parsed &&
+              (parsed.enabled === true ||
+                (isGlobalOff &&
+                  parsed.enabled !== false &&
+                  parsed.maxCount !== null &&
+                  parsed.maxCount !== undefined &&
+                  parsed.maxCount !== "" &&
+                  typeof parsed.maxCount !== "boolean" &&
+                  Number.isFinite(Number(parsed.maxCount)) &&
+                  Number(parsed.maxCount) >= 1));
+            if (!explicitlyOn) continue;
+            const leaseRaw = this.getMeta(`watchdog_lease:${cid}`, null);
+            let leaseObj = null;
+            if (leaseRaw && typeof leaseRaw === "string") {
+              leaseObj = JSON.parse(leaseRaw);
+              if (
+                leaseObj &&
+                (leaseObj.isSubagent === true ||
+                  (leaseObj.parentConversationId && leaseObj.parentConversationId !== cid) ||
+                  (leaseObj.rootSessionId && leaseObj.rootSessionId !== cid))
+              ) {
+                continue;
+              }
             }
-          }
-          const txPath = resolveStoreCandidateTranscriptPath(cid, {
-            transcriptPath: typeof leaseObj?.transcriptPath === "string" ? leaseObj.transcriptPath : "",
-            allowDefaultDb: allowDefaultSummaryDb
-          });
-          if ((allowDefaultSummaryDb || txPath) && DatabaseSyncCtor) {
-            const summary = inspectSummaryDbForSubagent(DatabaseSyncCtor, cid, {
-              transcriptPath: txPath,
+            const txPath = resolveStoreCandidateTranscriptPath(cid, {
+              transcriptPath: typeof leaseObj?.transcriptPath === "string" ? leaseObj.transcriptPath : "",
               allowDefaultDb: allowDefaultSummaryDb
             });
-            if (summary.isSubagent) continue;
-          }
-          if (txPath && inspectTranscriptGenesisFileForSubagent(txPath)) continue;
-          return true;
-        } catch {}
+            if ((allowDefaultSummaryDb || txPath) && summaryReader) {
+              const summary = summaryReader.lookup(cid, { transcriptPath: txPath });
+              if (summary.isSubagent) continue;
+            }
+            if (txPath && inspectTranscriptGenesisFileForSubagent(txPath)) continue;
+            return true;
+          } catch {}
+        }
+      } finally {
+        summaryReader?.close();
       }
     } catch {}
     return false;
@@ -1711,15 +2740,15 @@ export class SettingsMaintenanceMethods {
     return clamped;
   }
 
-  /** True iff a conversation (or __unbound__ tab) has an explicit per-window enabled or maxCount override */
+  /** True iff a conversation (or __unbound__ tab) has an explicit per-window enabled, maxCount, or intervalSec override */
   hasCustomTtlKeepaliveOverride(conversationId) {
     const cleanId = this._sanitizeKeepaliveConvId(conversationId);
     if (!cleanId) return false;
     const st = this.getTtlKeepaliveState(cleanId);
-    return st.enabled !== null || st.maxCount !== null;
+    return st.enabled !== null || st.maxCount !== null || st.intervalSec !== null;
   }
 
-  /** Clear per-conversation enabled/maxCount override so the window follows global again while preserving usedCount */
+  /** Clear per-conversation enabled/maxCount/intervalSec override so the window follows global again while preserving usedCount */
   clearTtlKeepaliveOverride(conversationId, nowMs = Date.now()) {
     const cleanId = this._sanitizeKeepaliveConvId(conversationId);
     if (!cleanId) return null;
@@ -1734,9 +2763,12 @@ export class SettingsMaintenanceMethods {
       cur.usedCount === 0 &&
       !cur.lastIdleAnchorTs &&
       !cur.lastSentTs &&
+      !cur.lastAttemptTs &&
       !cur.pendingAck &&
       !cur.coldMissTripped &&
       !cur.inKeepaliveTurn &&
+      !cur.lastDispatchId &&
+      !cur.pendingColdCheckId &&
       !cur.lastError
     ) {
       this.deleteMeta(metaKey);
@@ -1745,6 +2777,7 @@ export class SettingsMaintenanceMethods {
     return this.setTtlKeepaliveState(cleanId, {
       enabled: null,
       maxCount: null,
+      intervalSec: null,
       updatedTs: nowMs
     });
   }
@@ -1765,13 +2798,19 @@ export class SettingsMaintenanceMethods {
     const empty = {
       enabled: null,
       maxCount: null,
+      intervalSec: null,
       usedCount: 0,
       lastIdleAnchorTs: 0,
       lastSentTs: 0,
+      lastAttemptTs: 0,
       pendingAck: false,
       coldMissTripped: false,
       inKeepaliveTurn: false,
       lastColdCheckUsed: 0,
+      lastDispatchId: "",
+      lastDispatchMode: "",
+      pendingColdCheckId: "",
+      lastColdCheckedId: "",
       lastError: "",
       updatedTs: 0
     };
@@ -1807,12 +2846,18 @@ export class SettingsMaintenanceMethods {
         Number(rawMax) >= 1
           ? Math.min(20, Math.max(1, Math.floor(Number(rawMax))))
           : null;
+      const validInterval =
+        parsed.intervalSec !== undefined && parsed.intervalSec !== null
+          ? this._normalizeKeepaliveIntervalSec(parsed.intervalSec)
+          : null;
       return {
         enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : null,
         maxCount: validMax,
+        intervalSec: validInterval,
         usedCount: Number.isFinite(Number(parsed.usedCount)) && Number(parsed.usedCount) >= 0 ? Math.floor(Number(parsed.usedCount)) : 0,
         lastIdleAnchorTs: Number.isFinite(Number(parsed.lastIdleAnchorTs)) && Number(parsed.lastIdleAnchorTs) > 0 ? Math.floor(Number(parsed.lastIdleAnchorTs)) : 0,
         lastSentTs: Number.isFinite(Number(parsed.lastSentTs)) && Number(parsed.lastSentTs) > 0 ? Math.floor(Number(parsed.lastSentTs)) : 0,
+        lastAttemptTs: Number.isFinite(Number(parsed.lastAttemptTs)) && Number(parsed.lastAttemptTs) > 0 ? Math.floor(Number(parsed.lastAttemptTs)) : 0,
         pendingAck: Boolean(parsed.pendingAck),
         coldMissTripped: Boolean(parsed.coldMissTripped),
         inKeepaliveTurn: Boolean(parsed.inKeepaliveTurn),
@@ -1820,6 +2865,16 @@ export class SettingsMaintenanceMethods {
           Number.isFinite(Number(parsed.lastColdCheckUsed)) && Number(parsed.lastColdCheckUsed) >= 0
             ? Math.floor(Number(parsed.lastColdCheckUsed))
             : 0,
+        lastDispatchId:
+          typeof parsed.lastDispatchId === "string" ? parsed.lastDispatchId.trim().slice(0, 64) : "",
+        lastDispatchMode:
+          parsed.lastDispatchMode === "auto" || parsed.lastDispatchMode === "manual"
+            ? parsed.lastDispatchMode
+            : "",
+        pendingColdCheckId:
+          typeof parsed.pendingColdCheckId === "string" ? parsed.pendingColdCheckId.trim().slice(0, 64) : "",
+        lastColdCheckedId:
+          typeof parsed.lastColdCheckedId === "string" ? parsed.lastColdCheckedId.trim().slice(0, 64) : "",
         lastError: typeof parsed.lastError === "string" ? parsed.lastError.slice(0, 180) : "",
         updatedTs
       };
@@ -1866,7 +2921,16 @@ export class SettingsMaintenanceMethods {
             ? Math.min(20, Math.max(1, Math.floor(Number(rawMax))))
             : null;
         const validEnabled = typeof parsed?.enabled === "boolean" ? parsed.enabled : null;
-        if (!parsed || updatedTs <= 0 || safeNow - updatedTs > ttlMs || (validEnabled === null && validMax === null)) {
+        const validInterval =
+          parsed?.intervalSec !== undefined && parsed?.intervalSec !== null
+            ? this._normalizeKeepaliveIntervalSec(parsed.intervalSec)
+            : null;
+        if (
+          !parsed ||
+          updatedTs <= 0 ||
+          safeNow - updatedTs > ttlMs ||
+          (validEnabled === null && validMax === null && validInterval === null)
+        ) {
           this.db.prepare("DELETE FROM meta WHERE key = 'cache:ttl_keepalive_state:__unbound__'").run();
           return null;
         }
@@ -1886,13 +2950,19 @@ export class SettingsMaintenanceMethods {
         const migrated = {
           enabled: validEnabled,
           maxCount: validMax,
+          intervalSec: validInterval,
           usedCount: 0,
           lastIdleAnchorTs: 0,
           lastSentTs: 0,
+          lastAttemptTs: 0,
           pendingAck: false,
           coldMissTripped: false,
           inKeepaliveTurn: false,
           lastColdCheckUsed: 0,
+          lastDispatchId: "",
+          lastDispatchMode: "",
+          pendingColdCheckId: "",
+          lastColdCheckedId: "",
           lastError: "",
           updatedTs: safeNow
         };
@@ -1928,9 +2998,16 @@ export class SettingsMaintenanceMethods {
         : safePatch.maxCount !== undefined
           ? Math.min(20, Math.max(1, Math.floor(Number(safePatch.maxCount) || 1)))
           : cur.maxCount;
+    const nextIntervalSec =
+      safePatch.intervalSec === null
+        ? null
+        : safePatch.intervalSec !== undefined
+          ? (this._normalizeKeepaliveIntervalSec(safePatch.intervalSec) ?? cur.intervalSec)
+          : cur.intervalSec;
     const next = {
       enabled: nextEnabled,
       maxCount: nextMaxCount,
+      intervalSec: nextIntervalSec,
       usedCount:
         safePatch.usedCount !== undefined
           ? Math.max(0, Math.floor(Number(safePatch.usedCount) || 0))
@@ -1943,6 +3020,10 @@ export class SettingsMaintenanceMethods {
         safePatch.lastSentTs !== undefined
           ? Math.max(0, Math.floor(Number(safePatch.lastSentTs) || 0))
           : cur.lastSentTs,
+      lastAttemptTs:
+        safePatch.lastAttemptTs !== undefined
+          ? Math.max(0, Math.floor(Number(safePatch.lastAttemptTs) || 0))
+          : cur.lastAttemptTs,
       pendingAck: safePatch.pendingAck !== undefined ? Boolean(safePatch.pendingAck) : cur.pendingAck,
       coldMissTripped:
         safePatch.coldMissTripped !== undefined ? Boolean(safePatch.coldMissTripped) : cur.coldMissTripped,
@@ -1952,6 +3033,24 @@ export class SettingsMaintenanceMethods {
         safePatch.lastColdCheckUsed !== undefined
           ? Math.max(0, Math.floor(Number(safePatch.lastColdCheckUsed) || 0))
           : cur.lastColdCheckUsed,
+      lastDispatchId:
+        safePatch.lastDispatchId !== undefined
+          ? String(safePatch.lastDispatchId || "").trim().slice(0, 64)
+          : cur.lastDispatchId,
+      lastDispatchMode:
+        safePatch.lastDispatchMode !== undefined
+          ? safePatch.lastDispatchMode === "auto" || safePatch.lastDispatchMode === "manual"
+            ? safePatch.lastDispatchMode
+            : ""
+          : cur.lastDispatchMode,
+      pendingColdCheckId:
+        safePatch.pendingColdCheckId !== undefined
+          ? String(safePatch.pendingColdCheckId || "").trim().slice(0, 64)
+          : cur.pendingColdCheckId,
+      lastColdCheckedId:
+        safePatch.lastColdCheckedId !== undefined
+          ? String(safePatch.lastColdCheckedId || "").trim().slice(0, 64)
+          : cur.lastColdCheckedId,
       lastError:
         safePatch.lastError !== undefined ? String(safePatch.lastError || "").slice(0, 180) : cur.lastError,
       updatedTs:
@@ -1969,10 +3068,15 @@ export class SettingsMaintenanceMethods {
       usedCount: 0,
       lastIdleAnchorTs: 0,
       lastSentTs: 0,
+      lastAttemptTs: 0,
       pendingAck: false,
       coldMissTripped: false,
       inKeepaliveTurn: false,
       lastColdCheckUsed: 0,
+      lastDispatchId: "",
+      lastDispatchMode: "",
+      pendingColdCheckId: "",
+      lastColdCheckedId: "",
       lastError: "",
       updatedTs: nowMs
     });
@@ -2217,93 +3321,96 @@ export class SettingsMaintenanceMethods {
             isSameStorePath(this.dbPath, path.join(os.homedir(), ".agy-dart", "context.db")))
       );
       const DatabaseSyncCtor = this.db?.constructor || null;
-      const preScanRows = this.db
-        .prepare("SELECT key, value FROM meta WHERE key LIKE 'watchdog_lease:%'")
-        .all();
+      const summaryReader = DatabaseSyncCtor
+        ? createSummaryDbReader(DatabaseSyncCtor, { allowDefaultDb: allowDefaultSummaryDb })
+        : null;
       const subagentRepairMap = new Map();
-      for (const row of preScanRows || []) {
-        if (!row || typeof row.key !== "string" || typeof row.value !== "string") continue;
-        const cid = this._sanitizeKeepaliveConvId(row.key.slice("watchdog_lease:".length));
-        if (!cid || cid === "__unbound__") continue;
-        try {
-          const lease = JSON.parse(row.value);
-          if (!lease || typeof lease !== "object") continue;
-          if (lease.isSubagent === true) {
-            subagentRepairMap.set(cid, { markSubagent: false, scrubKeepalive: true, parentId: "" });
-            continue;
-          }
-          const inlineSub = Boolean(
-            (lease.parentConversationId && lease.parentConversationId !== cid) ||
-              (lease.rootSessionId && lease.rootSessionId !== cid) ||
-              (typeof lease.lastUserInput === "string" && STORE_HEADLESS_FINISH_RE.test(lease.lastUserInput))
-          );
-          if (inlineSub) {
-            subagentRepairMap.set(cid, {
-              markSubagent: true,
-              scrubKeepalive: true,
-              parentId: lease.parentConversationId || ""
-            });
-            continue;
-          }
-          let detectedSub = false;
-          let detectedKilled = false;
-          let foundParent = "";
-          const txPath = resolveStoreCandidateTranscriptPath(cid, {
-            transcriptPath: typeof lease.transcriptPath === "string" ? lease.transcriptPath : "",
-            allowDefaultDb: allowDefaultSummaryDb
-          });
-          if ((allowDefaultSummaryDb || txPath) && DatabaseSyncCtor) {
-            const summary = inspectSummaryDbForSubagent(DatabaseSyncCtor, cid, {
-              transcriptPath: txPath,
-              allowDefaultDb: allowDefaultSummaryDb
-            });
-            if (summary.isSubagent) detectedSub = true;
-            if (summary.killed) detectedKilled = true;
-            if (summary.parentId && summary.parentId !== cid) {
-              foundParent = summary.parentId;
-            }
-          }
-          if (!detectedSub && txPath && inspectTranscriptGenesisFileForSubagent(txPath)) {
-            detectedSub = true;
-          }
-          if (detectedSub || detectedKilled) {
-            subagentRepairMap.set(cid, {
-              markSubagent: detectedSub,
-              markKilled: detectedKilled,
-              scrubKeepalive: true,
-              parentId: foundParent
-            });
-          }
-        } catch {}
-      }
-
-      const kaPreRows = this.db
-        .prepare("SELECT key FROM meta WHERE key LIKE 'cache:ttl_keepalive_state:%'")
-        .all();
       const orphanSubagentKeepaliveIds = new Set();
-      for (const row of kaPreRows || []) {
-        if (!row || typeof row.key !== "string" || row.key.endsWith(":__unbound__")) continue;
-        const cid = this._sanitizeKeepaliveConvId(row.key.slice("cache:ttl_keepalive_state:".length));
-        if (!cid || subagentRepairMap.has(cid)) continue;
-        try {
-          const txPath = resolveStoreCandidateTranscriptPath(cid, { allowDefaultDb: allowDefaultSummaryDb });
-          let detectedSub = false;
-          let detectedKilled = false;
-          if ((allowDefaultSummaryDb || txPath) && DatabaseSyncCtor) {
-            const summary = inspectSummaryDbForSubagent(DatabaseSyncCtor, cid, {
-              transcriptPath: txPath,
+      try {
+        const preScanRows = this.db
+          .prepare("SELECT key, value FROM meta WHERE key LIKE 'watchdog_lease:%'")
+          .all();
+        for (const row of preScanRows || []) {
+          if (!row || typeof row.key !== "string" || typeof row.value !== "string") continue;
+          const cid = this._sanitizeKeepaliveConvId(row.key.slice("watchdog_lease:".length));
+          if (!cid || cid === "__unbound__") continue;
+          try {
+            const lease = JSON.parse(row.value);
+            if (!lease || typeof lease !== "object") continue;
+            if (lease.isSubagent === true) {
+              subagentRepairMap.set(cid, { markSubagent: false, scrubKeepalive: true, parentId: "" });
+              continue;
+            }
+            const inlineSub = Boolean(
+              (lease.parentConversationId && lease.parentConversationId !== cid) ||
+                (lease.rootSessionId && lease.rootSessionId !== cid) ||
+                (typeof lease.lastUserInput === "string" && STORE_HEADLESS_FINISH_RE.test(lease.lastUserInput))
+            );
+            if (inlineSub) {
+              subagentRepairMap.set(cid, {
+                markSubagent: true,
+                scrubKeepalive: true,
+                parentId: lease.parentConversationId || ""
+              });
+              continue;
+            }
+            if (summaryReader?.isBudgetExhausted()) continue;
+            let detectedSub = false;
+            let detectedKilled = false;
+            let foundParent = "";
+            const txPath = resolveStoreCandidateTranscriptPath(cid, {
+              transcriptPath: typeof lease.transcriptPath === "string" ? lease.transcriptPath : "",
               allowDefaultDb: allowDefaultSummaryDb
             });
-            if (summary.isSubagent) detectedSub = true;
-            if (summary.killed) detectedKilled = true;
-          }
-          if (!detectedSub && txPath && inspectTranscriptGenesisFileForSubagent(txPath)) {
-            detectedSub = true;
-          }
-          if (detectedSub || detectedKilled) {
-            orphanSubagentKeepaliveIds.add(cid);
-          }
-        } catch {}
+            if ((allowDefaultSummaryDb || txPath) && summaryReader) {
+              const summary = summaryReader.lookup(cid, { transcriptPath: txPath });
+              if (summary.isSubagent) detectedSub = true;
+              if (summary.killed) detectedKilled = true;
+              if (summary.parentId && summary.parentId !== cid) {
+                foundParent = summary.parentId;
+              }
+            }
+            if (!detectedSub && txPath && inspectTranscriptGenesisFileForSubagent(txPath)) {
+              detectedSub = true;
+            }
+            if (detectedSub || detectedKilled) {
+              subagentRepairMap.set(cid, {
+                markSubagent: detectedSub,
+                markKilled: detectedKilled,
+                scrubKeepalive: true,
+                parentId: foundParent
+              });
+            }
+          } catch {}
+        }
+
+        const kaPreRows = this.db
+          .prepare("SELECT key FROM meta WHERE key LIKE 'cache:ttl_keepalive_state:%'")
+          .all();
+        for (const row of kaPreRows || []) {
+          if (!row || typeof row.key !== "string" || row.key.endsWith(":__unbound__")) continue;
+          const cid = this._sanitizeKeepaliveConvId(row.key.slice("cache:ttl_keepalive_state:".length));
+          if (!cid || subagentRepairMap.has(cid)) continue;
+          if (summaryReader?.isBudgetExhausted()) break;
+          try {
+            const txPath = resolveStoreCandidateTranscriptPath(cid, { allowDefaultDb: allowDefaultSummaryDb });
+            let detectedSub = false;
+            let detectedKilled = false;
+            if ((allowDefaultSummaryDb || txPath) && summaryReader) {
+              const summary = summaryReader.lookup(cid, { transcriptPath: txPath });
+              if (summary.isSubagent) detectedSub = true;
+              if (summary.killed) detectedKilled = true;
+            }
+            if (!detectedSub && txPath && inspectTranscriptGenesisFileForSubagent(txPath)) {
+              detectedSub = true;
+            }
+            if (detectedSub || detectedKilled) {
+              orphanSubagentKeepaliveIds.add(cid);
+            }
+          } catch {}
+        }
+      } finally {
+        summaryReader?.close();
       }
 
       this._withWriteTx(() => {
@@ -2582,7 +3689,7 @@ export class SettingsMaintenanceMethods {
         const leaseCutoffTs = Math.min(cutoffTs, now - 24 * 3600 * 1000);
         const metaRows = this.db
           .prepare(
-            "SELECT key, value FROM meta WHERE key LIKE 'cache_alert:%' OR key LIKE 'compact_invalidated:%' OR key LIKE 'sensitive_read_confirm:%' OR key LIKE 'large_read_confirm:%' OR key LIKE 'conv_turn_seq:%' OR key LIKE 'watchdog_lease:%' OR key LIKE 'ttl_calibration:%' OR key LIKE 'cache:ttl_keepalive_state:%'"
+            "SELECT key, value FROM meta WHERE key LIKE 'cache_alert:%' OR key LIKE 'compact_invalidated:%' OR key LIKE 'sensitive_read_confirm:%' OR key LIKE 'large_read_confirm:%' OR key LIKE 'conv_turn_seq:%' OR key LIKE 'watchdog_lease:%' OR key LIKE 'session_workspace:%' OR key LIKE 'ttl_calibration:%' OR key LIKE 'cache:ttl_keepalive_state:%'"
           )
           .all();
         const delMetaStmt = this.db.prepare("DELETE FROM meta WHERE key = ?");
@@ -2631,9 +3738,15 @@ export class SettingsMaintenanceMethods {
               (parsedObj.usedCount > 0 ||
                 parsedObj.lastIdleAnchorTs > 0 ||
                 parsedObj.lastSentTs > 0 ||
+                parsedObj.lastAttemptTs > 0 ||
                 parsedObj.pendingAck ||
                 parsedObj.coldMissTripped ||
                 parsedObj.inKeepaliveTurn ||
+                parsedObj.lastDispatchId ||
+                parsedObj.lastDispatchMode ||
+                parsedObj.pendingColdCheckId ||
+                parsedObj.lastColdCheckedId ||
+                parsedObj.lastColdCheckUsed > 0 ||
                 parsedObj.lastError)
             ) {
               upsertMetaStmt.run(
@@ -2647,16 +3760,21 @@ export class SettingsMaintenanceMethods {
                   usedCount: 0,
                   lastIdleAnchorTs: 0,
                   lastSentTs: 0,
+                  lastAttemptTs: 0,
                   pendingAck: false,
                   coldMissTripped: false,
                   inKeepaliveTurn: false,
                   lastColdCheckUsed: 0,
+                  lastDispatchId: "",
+                  lastDispatchMode: "",
+                  pendingColdCheckId: "",
+                  lastColdCheckedId: "",
                   lastError: "",
                   updatedTs: entryTs > 0 ? entryTs : now
                 })
               );
             }
-          } else if (row.key.startsWith("watchdog_lease:")) {
+          } else if (row.key.startsWith("watchdog_lease:") || row.key.startsWith("session_workspace:")) {
             if (entryTs <= 0 || entryTs < (days === 0 ? cutoffTs : leaseCutoffTs)) {
               delMetaStmt.run(row.key);
             }
@@ -2686,15 +3804,20 @@ export class SettingsMaintenanceMethods {
     } catch {}
 
     let vacuumed = false;
-    if (vacuum) {
+    if (vacuum === "auto") {
+      const autoRes = this.maybeAutoVacuum();
+      vacuumed = Boolean(autoRes.vacuumed);
+    } else if (vacuum) {
       try {
         this.db.exec("VACUUM;");
         this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        this.setMeta("last_vacuum_ts", String(Date.now()));
         vacuumed = true;
       } catch {}
     }
 
     const bytesAfter = getDiskSize();
+    const storageHealth = this.getStorageHealth();
 
     return {
       ok: true,
@@ -2704,7 +3827,8 @@ export class SettingsMaintenanceMethods {
       bytesBefore,
       bytesAfter,
       reclaimedBytes: Math.max(0, bytesBefore - bytesAfter),
-      vacuumed
+      vacuumed,
+      storageHealth
     };
   }
 

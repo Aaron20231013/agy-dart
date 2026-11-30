@@ -2,6 +2,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -11,10 +12,11 @@ try {
   enableVersionedCompileCache();
 } catch {}
 
-const [{ stableSortObject }, { ContextModeStore }, { createTools, normalizeSessionId }, handoffMod] = await Promise.all([
+const [{ stableSortObject }, { ContextModeStore }, { createTools, enforceToolCallWireBudget, normalizeSessionId }, { getEffectiveConfig }, handoffMod] = await Promise.all([
   import("./lib/stable-json.js"),
   import("./lib/store.js"),
   import("./lib/tools.js"),
+  import("./lib/config.js"),
   import("./lib/handoff.js").catch(() => ({}))
 ]);
 const inferWorkspaceFromStore =
@@ -78,11 +80,33 @@ function resolveDirectoryCandidate(raw) {
       return null;
     }
   }
+  if (candidate === "~") {
+    candidate = os.homedir();
+  } else if (candidate.startsWith("~/") || candidate.startsWith("~\\")) {
+    candidate = path.join(os.homedir(), candidate.slice(2));
+  }
   try {
     const abs = path.resolve(candidate);
     if (fs.statSync(abs).isDirectory()) return abs;
   } catch {}
   return null;
+}
+
+function resolveConfiguredWorkspace() {
+  try {
+    const cfgDir = resolveDirectoryCandidate(getEffectiveConfig().defaultCwd);
+    if (cfgDir && !isInsideInstalledPluginDir(cfgDir)) return cfgDir;
+  } catch {}
+  return null;
+}
+
+function resolveRootsTimeoutCtx(defaultMs) {
+  const raw = process.env.AGY_DART_ROOTS_TIMEOUT_MS;
+  if (typeof raw === "string" && raw.trim()) {
+    const n = Number(raw.trim());
+    if (Number.isFinite(n) && n >= 50 && n <= 15000) return Math.floor(n);
+  }
+  return defaultMs;
 }
 
 function resolveSingleWorkspace(candidates) {
@@ -136,11 +160,15 @@ let explicitWorkspaceConfigured = Boolean(envWorkspaceDir && !isInsideInstalledP
 let clientSupportsRoots = false;
 let cachedRootsDir = null;
 let rootsQueried = false;
+let rootsUnsupported = false;
+let rootsTimeoutCount = 0;
+let rootsRetryAfterMs = 0;
 let rootsEpoch = 0;
 let inFlightRootsPromise = null;
 let nextRootsReqSeq = 1;
 const pendingClientRequests = new Map();
 let initSessionId = null;
+let clientSupportsMcpUi = false;
 const callContext = new AsyncLocalStorage();
 
 function resolveHostSessionId() {
@@ -154,19 +182,60 @@ function resolveHostSessionId() {
   );
 }
 
+function resolveDirectConversationIdForCall() {
+  return (
+    callContext.getStore()?.directConversationId ||
+    callContext.getStore()?.sessionId ||
+    initSessionId ||
+    normalizeSessionId(process.env.ANTIGRAVITY_CONVERSATION_ID) ||
+    normalizeSessionId(process.env.CONVERSATION_ID)
+  );
+}
+
 function resolveActiveWorkspaceState() {
   if (explicitWorkspaceConfigured) {
-    return { cwd: currentCwd, confirmed: true };
+    return { cwd: currentCwd, confirmed: true, located: true };
   }
   if (cachedRootsDir) {
-    return { cwd: cachedRootsDir, confirmed: true };
+    return { cwd: cachedRootsDir, confirmed: true, located: true };
   }
   const insidePlugin = isInsideInstalledPluginDir(currentCwd);
   const hostSessionId = resolveHostSessionId();
-  if (insidePlugin && hostSessionId && inferWorkspaceFromStore) {
-    const inferred = inferWorkspaceFromStore(store, hostSessionId);
-    if (inferred && !isInsideInstalledPluginDir(inferred)) {
-      return { cwd: inferred, confirmed: true };
+  const directConvId = resolveDirectConversationIdForCall();
+  const hasExistingStore = Boolean(store.db || fs.existsSync(store.dbPath));
+  if (insidePlugin && (hostSessionId || directConvId)) {
+    if (hasExistingStore && typeof store.resolveSessionWorkspace === "function") {
+      const sessDir = store.resolveSessionWorkspace([directConvId, hostSessionId], {
+        pluginRootNorm: PLUGIN_ROOT_NORM
+      });
+      if (sessDir && !isInsideInstalledPluginDir(sessDir)) {
+        return { cwd: sessDir, confirmed: true, located: true };
+      }
+    }
+    if (hostSessionId && inferWorkspaceFromStore) {
+      const inferred = inferWorkspaceFromStore(store, hostSessionId);
+      if (inferred && !isInsideInstalledPluginDir(inferred)) {
+        return { cwd: inferred, confirmed: true, located: true };
+      }
+    }
+  }
+  const configuredDir = resolveConfiguredWorkspace();
+  if (configuredDir) {
+    return { cwd: configuredDir, confirmed: true, located: true };
+  }
+  if (
+    insidePlugin &&
+    !hostSessionId &&
+    !directConvId &&
+    hasExistingStore &&
+    typeof store.resolveUniqueActiveWorkspace === "function"
+  ) {
+    const activeRes = store.resolveUniqueActiveWorkspace({ pluginRootNorm: PLUGIN_ROOT_NORM });
+    if (activeRes.status === "unique" && activeRes.dir && !isInsideInstalledPluginDir(activeRes.dir)) {
+      return { cwd: activeRes.dir, confirmed: true, located: true };
+    }
+    if (activeRes.status === "ambiguous") {
+      return { cwd: currentCwd, confirmed: false, ambiguousDirs: activeRes.dirs };
     }
   }
   return { cwd: currentCwd, confirmed: !insidePlugin && Boolean(hostSessionId) };
@@ -189,7 +258,12 @@ function resolveSessionIdForCall(cwd, { optional = false } = {}) {
       return hostSessionId;
     }
   }
-  const located = explicitWorkspaceConfigured || cachedRootsDir || callContext.getStore()?.explicitPath;
+  const wsState = resolveActiveWorkspaceState();
+  const located =
+    explicitWorkspaceConfigured ||
+    cachedRootsDir ||
+    callContext.getStore()?.explicitPath ||
+    Boolean(wsState?.located && normalizeCompareDir(wsState.cwd) === normalizeCompareDir(cwd));
   if (!located || !handoffMod.isSafeWorkspaceDir?.(cwd) || isInsideInstalledPluginDir(cwd)) {
     if (optional) return null;
     throw new Error("Workspace root could not be determined for anonymous session data. Pass the active workspace absolute path in 'cwd'.");
@@ -220,7 +294,7 @@ const tools = createTools({
 const RAW_TOOL_DEFINITIONS = [
   {
     name: "ctx_batch",
-    description: "Run shell commands in order. Index output and return a preview or query hits.",
+    description: "Run shell commands in order; index output and return preview or query hits.",
     inputSchema: {
       type: "object",
       properties: {
@@ -233,7 +307,7 @@ const RAW_TOOL_DEFINITIONS = [
   },
   {
     name: "ctx_doctor",
-    description: "Check database, settings and runtime health.",
+    description: "Check DB, config and runtime health.",
     inputSchema: {
       type: "object",
       properties: {
@@ -243,7 +317,7 @@ const RAW_TOOL_DEFINITIONS = [
   },
   {
     name: "ctx_execute",
-    description: "Filter large data with code. Return a preview and index the output. Give intent first. For >5 lines use a conversation scratch dir (or OS temp) and pass file + args.",
+    description: "Filter large data locally; preview & index output. Give intent first; >5 lines use scratch dir (or OS temp) with file + args.",
     inputSchema: {
       type: "object",
       properties: {
@@ -260,7 +334,7 @@ const RAW_TOOL_DEFINITIONS = [
   },
   {
     name: "ctx_index",
-    description: "Index a file, URL or text for ctx_search.",
+    description: "Index file, URL or text for ctx_search.",
     inputSchema: {
       type: "object",
       properties: {
@@ -274,7 +348,7 @@ const RAW_TOOL_DEFINITIONS = [
   },
   {
     name: "ctx_purge",
-    description: "Delete indexed data in scope (default: session).",
+    description: "Delete indexed data by scope (default: session).",
     inputSchema: {
       type: "object",
       properties: {
@@ -288,7 +362,7 @@ const RAW_TOOL_DEFINITIONS = [
   },
   {
     name: "ctx_resume",
-    description: "Recover session state after /compact or fetch an event by seq.",
+    description: "Restore post-/compact state or fetch event by seq.",
     inputSchema: {
       type: "object",
       properties: {
@@ -300,7 +374,7 @@ const RAW_TOOL_DEFINITIONS = [
   },
   {
     name: "ctx_search",
-    description: "Find ranked snippets in indexed sources.",
+    description: "Search ranked snippets in indexed sources.",
     inputSchema: {
       type: "object",
       properties: {
@@ -316,7 +390,7 @@ const RAW_TOOL_DEFINITIONS = [
   },
   {
     name: "ctx_stats",
-    description: "Report context savings. reset purges session data.",
+    description: "Report context savings (reset purges session).",
     inputSchema: {
       type: "object",
       properties: {
@@ -328,9 +402,157 @@ const RAW_TOOL_DEFINITIONS = [
   }
 ];
 
+const SUPPORTED_PROTOCOL_VERSIONS = new Set([
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05"
+]);
+const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
+const SERVER_INSTRUCTIONS =
+  "Use ctx_execute (short intent) to filter >16 KB logs/JSON/CSV/API locally (<=5 inline lines, else scratch/OS temp file + args). Use ctx_index + ctx_search for long docs/URLs. After /compact call ctx_resume (sessionId on shared hosts).";
+
+export const MCP_APP_EXTENSION_ID = "io.modelcontextprotocol/ui";
+export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+export const MCP_APP_RESOURCE_URI = "ui://agy-dart/diagnostics.html";
+const MCP_APP_TOOLS = new Set(["ctx_stats", "ctx_doctor"]);
+const MCP_APP_HTML_PATH = path.join(__dirname, "ui", "diagnostics.html");
+const MAX_MCP_APP_HTML_BYTES = 2 * 1024 * 1024;
+
+function detectClientMcpUiSupport(capabilities) {
+  const uiExt = capabilities?.extensions?.[MCP_APP_EXTENSION_ID];
+  if (!uiExt || typeof uiExt !== "object" || Array.isArray(uiExt)) return false;
+  if (!Array.isArray(uiExt.mimeTypes) || uiExt.mimeTypes.length === 0) return false;
+  return uiExt.mimeTypes.some(
+    (m) => typeof m === "string" && m.trim().toLowerCase() === MCP_APP_MIME_TYPE
+  );
+}
+
+function readMcpAppDiagnosticsHtml() {
+  const overrideRaw = typeof process.env.AGY_DART_MCP_APP_HTML === "string" ? process.env.AGY_DART_MCP_APP_HTML.trim() : "";
+  let targetPath = MCP_APP_HTML_PATH;
+  if (overrideRaw && /\.html?$/i.test(overrideRaw)) {
+    const resolvedOverride = path.resolve(overrideRaw);
+    try {
+      const st = fs.statSync(resolvedOverride);
+      if (st.isFile() && st.size > 0 && st.size <= MAX_MCP_APP_HTML_BYTES) {
+        targetPath = resolvedOverride;
+      }
+    } catch {}
+  }
+  const st = fs.statSync(targetPath);
+  if (!st.isFile() || st.size <= 0 || st.size > MAX_MCP_APP_HTML_BYTES) {
+    throw new Error("Invalid diagnostics UI resource size");
+  }
+  return fs.readFileSync(targetPath, "utf8");
+}
+
+function buildCompactStatsModelSummary(result) {
+  const s = result?.stats || {};
+  const g = result?.ghost || {};
+  const summary = {
+    sessionId: s.sessionId || "",
+    calls: s.calls || 0,
+    totalRawBytes: s.totalRawBytes || 0,
+    totalReturnedBytes: s.totalReturnedBytes || 0,
+    keptOutBytes: s.keptOutBytes || 0,
+    tokensKeptOut: s.tokensKeptOut || 0,
+    savingsPercent: s.savingsPercent || 0,
+    uiRendered: true
+  };
+  if (g.totalBlocked > 0) {
+    summary.ghost = {
+      totalBlocked: g.totalBlocked,
+      ghostRecalls: g.ghostRecalls,
+      evictionEfficiency: g.evictionEfficiency,
+      ...(g.recommendation ? { recommendation: g.recommendation } : {})
+    };
+  }
+  return summary;
+}
+
+function buildCompactDoctorModelSummary(result) {
+  const d = result?.doctor || {};
+  const rg = result?.readGuard || {};
+  const feat = result?.features || {};
+  const sm = result?.safetyMonitor || {};
+  const cfg = result?.config || {};
+  const pf = result?.projectFilters || {};
+  const isHealthy = Boolean(d.allOk === true || d.ok === true || String(d.status || "").toUpperCase() === "HEALTHY");
+  return {
+    ok: isHealthy,
+    status: d.status || (isHealthy ? "HEALTHY" : "ERROR"),
+    dbSizeBytes: d.dbSizeBytes || 0,
+    sources: d.totalSources ?? d.sources ?? d.sourcesCount ?? 0,
+    events: d.totalEvents ?? d.events ?? d.eventsCount ?? 0,
+    chunks: d.totalChunksIndexed ?? d.chunks ?? d.chunksCount ?? 0,
+    readGuardMode: rg.mode || "",
+    sourceCutoffBytes: rg.sourceCutoffBytes ?? null,
+    cliFilterEnabled: Boolean(feat.cliFilterEnabled),
+    readDedupEnabled: Boolean(feat.readDedupEnabled),
+    safetyStatus: sm.status || "not_detected",
+    safetySeverity: sm.severity || "none",
+    configLoaded: Boolean(cfg.loaded),
+    ...(cfg.error ? { configError: cfg.error } : {}),
+    projectFiltersLoaded: pf.loadedCount || 0,
+    projectFiltersRejected: pf.rejectedCount || 0,
+    uiRendered: true
+  };
+}
+
+function formatToolCallResponse(toolName, result, { uiSupported = false } = {}) {
+  if (typeof result === "string") {
+    return {
+      content: [{ type: "text", text: result }],
+      isError: false
+    };
+  }
+  if (toolName === "ctx_stats" && result && typeof result === "object") {
+    const structured = {
+      stats: result.stats,
+      ghost: result.ghost,
+      featureRoi: result.featureRoi
+    };
+    if (uiSupported) {
+      return {
+        content: [{ type: "text", text: JSON.stringify(buildCompactStatsModelSummary(result)) }],
+        structuredContent: { kind: "ctx_stats", ...structured },
+        isError: false
+      };
+    }
+    return {
+      content: [{ type: "text", text: JSON.stringify(structured) }],
+      isError: false
+    };
+  }
+  if (toolName === "ctx_doctor" && result && typeof result === "object" && uiSupported) {
+    return {
+      content: [{ type: "text", text: JSON.stringify(buildCompactDoctorModelSummary(result)) }],
+      structuredContent: { kind: "ctx_doctor", ...result },
+      isError: false
+    };
+  }
+  return {
+    content: [{ type: "text", text: JSON.stringify(result) }],
+    isError: false
+  };
+}
+
 export const TOOL_DEFINITIONS = Object.freeze(
   RAW_TOOL_DEFINITIONS
     .map((def) => stableSortObject(def))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+);
+
+export const TOOL_DEFINITIONS_WITH_UI = Object.freeze(
+  RAW_TOOL_DEFINITIONS
+    .map((def) =>
+      stableSortObject(
+        MCP_APP_TOOLS.has(def.name)
+          ? { ...def, _meta: { ui: { resourceUri: MCP_APP_RESOURCE_URI } } }
+          : def
+      )
+    )
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 );
 
@@ -345,21 +567,30 @@ function sendJsonRpc(obj) {
 }
 
 function requestClientRootsList(timeoutMs = 1000) {
-  if (stdinClosed) return Promise.resolve(null);
+  if (stdinClosed) return Promise.resolve({ status: "error", dir: null });
   if (inFlightRootsPromise) return inFlightRootsPromise;
   inFlightRootsPromise = new Promise((resolve) => {
     const reqId = `agy-ctx-roots-${nextRootsReqSeq++}`;
     const timer = setTimeout(() => {
       pendingClientRequests.delete(reqId);
-      resolve(null);
+      resolve({ status: "timeout", dir: null });
     }, timeoutMs);
     timer.unref();
     pendingClientRequests.set(reqId, {
       timer,
       resolve: (respMsg) => {
         clearTimeout(timer);
+        if (respMsg && typeof respMsg === "object" && Object.prototype.hasOwnProperty.call(respMsg, "status")) {
+          resolve(respMsg);
+          return;
+        }
+        if (respMsg && typeof respMsg === "object" && Object.prototype.hasOwnProperty.call(respMsg, "error")) {
+          resolve({ status: "error", dir: null });
+          return;
+        }
         const roots = respMsg?.result?.roots;
-        resolve(Array.isArray(roots) ? resolveSingleWorkspace(roots.map(item => item?.uri || item?.path)) : null);
+        const dir = Array.isArray(roots) ? resolveSingleWorkspace(roots.map(item => item?.uri || item?.path)) : null;
+        resolve(dir ? { status: "ok", dir } : { status: "empty", dir: null });
       }
     });
     sendJsonRpc({ jsonrpc: "2.0", id: reqId, method: "roots/list" });
@@ -371,6 +602,12 @@ function requestClientRootsList(timeoutMs = 1000) {
   });
   inFlightRootsPromise = trackedPromise;
   return trackedPromise;
+}
+
+const MAX_TOOL_CALL_WIRE_BYTES = 8800;
+
+function sendToolCallResponse(id, response) {
+  sendResponse(id, enforceToolCallWireBudget(id, response, MAX_TOOL_CALL_WIRE_BYTES));
 }
 
 function sendResponse(id, result) {
@@ -398,7 +635,7 @@ let shuttingDown = false;
 function cancelPendingClientRequests() {
   for (const [, pending] of pendingClientRequests) {
     clearTimeout(pending.timer);
-    pending.resolve(null);
+    pending.resolve({ status: "error", dir: null });
   }
   pendingClientRequests.clear();
 }
@@ -468,6 +705,9 @@ rl.on("line", async (line) => {
       rootsEpoch += 1;
       cachedRootsDir = null;
       rootsQueried = false;
+      rootsUnsupported = false;
+      rootsTimeoutCount = 0;
+      rootsRetryAfterMs = 0;
       inFlightRootsPromise = null;
     }
     return;
@@ -480,6 +720,7 @@ rl.on("line", async (line) => {
         clientSupportsRoots = Boolean(
           params?.capabilities && typeof params.capabilities === "object" && params.capabilities.roots
         );
+        clientSupportsMcpUi = detectClientMcpUiSupport(params?.capabilities);
         const initCandidates = [
           ...(Array.isArray(params?.workspaceFolders)
             ? params.workspaceFolders.map((w) => w?.uri || w?.path)
@@ -494,13 +735,21 @@ rl.on("line", async (line) => {
         }
         const initSid = normalizeSessionId(params?.sessionId);
         if (initSid) initSessionId = initSid;
+        const requestedProto = typeof params?.protocolVersion === "string" ? params.protocolVersion.trim() : "";
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requestedProto)
+          ? requestedProto
+          : DEFAULT_PROTOCOL_VERSION;
+        const capabilities = clientSupportsMcpUi
+          ? { tools: {}, resources: {}, extensions: { [MCP_APP_EXTENSION_ID]: {} } }
+          : { tools: {} };
         sendResponse(id, {
-          protocolVersion: params?.protocolVersion || "2024-11-05",
-          capabilities: { tools: {} },
+          protocolVersion,
+          capabilities,
           serverInfo: {
             name: "agy-dart-context",
             version: pkgVersion
-          }
+          },
+          instructions: SERVER_INSTRUCTIONS
         });
         break;
       }
@@ -511,7 +760,62 @@ rl.on("line", async (line) => {
       }
 
       case "tools/list": {
-        sendResponse(id, { tools: TOOL_DEFINITIONS });
+        sendResponse(id, { tools: clientSupportsMcpUi ? TOOL_DEFINITIONS_WITH_UI : TOOL_DEFINITIONS });
+        break;
+      }
+
+      case "resources/list": {
+        sendResponse(id, {
+          resources: clientSupportsMcpUi
+            ? [
+                {
+                  uri: MCP_APP_RESOURCE_URI,
+                  name: "agy-dart Diagnostics",
+                  description: "Interactive inline card for agy-dart context savings (ctx_stats) and runtime health (ctx_doctor).",
+                  mimeType: MCP_APP_MIME_TYPE,
+                  _meta: { ui: { prefersBorder: true } }
+                }
+              ]
+            : []
+        });
+        break;
+      }
+
+      case "resources/read": {
+        const uri = typeof params?.uri === "string" ? params.uri.trim() : "";
+        if (!uri) {
+          sendError(id, -32602, "Invalid params: 'uri' is required");
+          break;
+        }
+        if (uri !== MCP_APP_RESOURCE_URI) {
+          sendError(id, -32002, `Resource not found: ${uri}`);
+          break;
+        }
+        try {
+          const html = readMcpAppDiagnosticsHtml();
+          sendResponse(id, {
+            contents: [
+              {
+                uri: MCP_APP_RESOURCE_URI,
+                mimeType: MCP_APP_MIME_TYPE,
+                text: html,
+                _meta: { ui: { prefersBorder: true } }
+              }
+            ]
+          });
+        } catch (readErr) {
+          sendError(id, -32603, `Failed to read UI resource: ${readErr?.message || String(readErr)}`);
+        }
+        break;
+      }
+
+      case "resources/templates/list": {
+        sendResponse(id, { resourceTemplates: [] });
+        break;
+      }
+
+      case "prompts/list": {
+        sendResponse(id, { prompts: [] });
         break;
       }
 
@@ -539,24 +843,43 @@ rl.on("line", async (line) => {
             break;
           }
         }
-        if (
+        const shouldQueryRootsCtx =
           !explicitWorkspaceConfigured &&
+          !cachedRootsDir &&
           !rootsQueried &&
+          !rootsUnsupported &&
           !stdinClosed &&
           !isExplicitAbsoluteCwdArg(toolArgs.cwd) &&
-          (clientSupportsRoots || isInsideInstalledPluginDir(currentCwd))
-        ) {
+          (clientSupportsRoots
+            ? Date.now() >= rootsRetryAfterMs
+            : isInsideInstalledPluginDir(currentCwd) && !resolveConfiguredWorkspace());
+        if (shouldQueryRootsCtx) {
           const epoch = rootsEpoch;
-          const rootsDir = await requestClientRootsList(1000);
+          const timeoutMs = resolveRootsTimeoutCtx(clientSupportsRoots ? 2500 : 400);
+          const rootsRes = await requestClientRootsList(timeoutMs);
           if (rootsEpoch !== epoch) {
-            sendResponse(id, {
+            sendToolCallResponse(id, {
               isError: true,
               content: [{ type: "text", text: "Workspace roots changed during this call. Retry with the active workspace in 'cwd'." }]
             });
             break;
           }
-          rootsQueried = true;
-          cachedRootsDir = rootsDir;
+          if (rootsRes.status === "ok" && rootsRes.dir) {
+            rootsQueried = true;
+            cachedRootsDir = rootsRes.dir;
+            rootsTimeoutCount = 0;
+            rootsRetryAfterMs = 0;
+          } else if (rootsRes.status === "error") {
+            rootsQueried = true;
+            rootsUnsupported = true;
+            cachedRootsDir = null;
+          } else if (rootsRes.status === "empty" || !clientSupportsRoots) {
+            rootsQueried = true;
+            cachedRootsDir = null;
+          } else if (rootsRes.status === "timeout") {
+            rootsTimeoutCount += 1;
+            rootsRetryAfterMs = rootsTimeoutCount >= 2 ? Date.now() + 30000 : Date.now();
+          }
         }
         // Strictly per-call session isolation via AsyncLocalStorage: never mutate process-global
         // session state across concurrent conversations sharing one long-lived MCP stdio server.
@@ -597,17 +920,12 @@ rl.on("line", async (line) => {
             },
             () => tools[toolName](toolArgs)
           );
-          sendResponse(id, {
-            content: [
-              {
-                type: "text",
-                text: typeof result === "string" ? result : JSON.stringify(result, null, 2)
-              }
-            ],
-            isError: false
-          });
+          sendToolCallResponse(
+            id,
+            formatToolCallResponse(toolName, result, { uiSupported: clientSupportsMcpUi })
+          );
         } catch (toolErr) {
-          sendResponse(id, {
+          sendToolCallResponse(id, {
             content: [
               {
                 type: "text",

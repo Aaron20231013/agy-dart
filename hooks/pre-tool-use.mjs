@@ -3,7 +3,13 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { enableVersionedCompileCache } from "./compile-cache.mjs";
+import {
+  enableVersionedCompileCache,
+  isSameFilePath,
+  readStdin,
+  resolveDirectConversationId,
+  resolveSessionId as resolveSharedSessionId
+} from "./compile-cache.mjs";
 import { getConfigSnapshot, getEffectiveConfig } from "../context/lib/config.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -11,20 +17,7 @@ const __dirname = path.dirname(__filename);
 const CLI_FILTER_SCRIPT = path.resolve(__dirname, "cli-filter.mjs");
 const PLUGIN_ROOT_POSIX = path.resolve(__dirname, "..").replace(/\\/g, "/");
 
-function isMainModule() {
-  if (!process.argv[1]) return false;
-  const norm = (p) => {
-    const resolved = path.resolve(p);
-    let real = resolved;
-    try {
-      real = fs.realpathSync(resolved);
-    } catch {}
-    return process.platform === "win32" ? real.toLowerCase() : real;
-  };
-  return norm(process.argv[1]) === norm(__filename);
-}
-
-const isDirectRun = isMainModule();
+const isDirectRun = Boolean(process.argv[1] && isSameFilePath(process.argv[1], __filename));
 
 // Dynamically loaded AFTER enableVersionedCompileCache() in CLI runs so Node's V8 compile cache
 // actually caches store.js & filter-rules.mjs AND 0-SQLite fast paths skip loading them entirely.
@@ -36,7 +29,9 @@ let parseGitSubcommandFn = null;
 let securityModule = null;
 let textDiffModule = null;
 let cacheAnalyzerModule = null;
-let watchdogLeaseModule = null;
+let watchdogLeaseCoreModule = null;
+let watchdogSummariesModule = null;
+let watchdogTranscriptModule = null;
 
 async function ensureStoreClass() {
   if (!ContextModeStoreClass) {
@@ -78,11 +73,25 @@ async function ensureCacheAnalyzer() {
   return cacheAnalyzerModule;
 }
 
-async function ensureWatchdogLease() {
-  if (!watchdogLeaseModule) {
-    watchdogLeaseModule = await import("../context/lib/watchdog-lease.js");
+async function ensureWatchdogLeaseCore() {
+  if (!watchdogLeaseCoreModule) {
+    watchdogLeaseCoreModule = await import("../context/lib/watchdog-lease-core.js");
   }
-  return watchdogLeaseModule;
+  return watchdogLeaseCoreModule;
+}
+
+async function ensureWatchdogSummaries() {
+  if (!watchdogSummariesModule) {
+    watchdogSummariesModule = await import("../context/lib/watchdog-summaries.js");
+  }
+  return watchdogSummariesModule;
+}
+
+async function ensureWatchdogTranscript() {
+  if (!watchdogTranscriptModule) {
+    watchdogTranscriptModule = await import("../context/lib/watchdog-transcript.js");
+  }
+  return watchdogTranscriptModule;
 }
 
 if (!isDirectRun) {
@@ -264,8 +273,8 @@ const KNOWN_TEXT_EXTENSIONS = new Set([
 
 const BINARY_EXTENSIONS = new Set([
   ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
-  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tiff", ".tif",
-  ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".mp4", ".webm", ".mkv", ".avi", ".mov",
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".avif", ".bmp", ".ico", ".tiff", ".tif",
+  ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".amr", ".mp4", ".webm", ".mkv", ".avi", ".mov",
   ".zip", ".tar", ".gz", ".7z", ".rar", ".exe", ".dll", ".so", ".dylib", ".bin",
   ".blend", ".fbx", ".obj", ".gltf", ".glb", ".wasm"
 ]);
@@ -554,6 +563,31 @@ export function classifyFileTier(
   return { tier: "source", isMinifiedContent: false };
 }
 
+function isPathInsideWorkspaceRoots(targetPath, payloadCwd, workspacePaths = []) {
+  if (!targetPath) return true;
+  const roots = [];
+  if (Array.isArray(workspacePaths)) {
+    for (const r of workspacePaths) {
+      if (typeof r === "string" && r.trim()) roots.push(r.trim());
+    }
+  }
+  if (typeof payloadCwd === "string" && payloadCwd.trim()) roots.push(payloadCwd.trim());
+  if (roots.length === 0) return true;
+  const norm = (p) => {
+    const resolved = path.resolve(p).replace(/\\/g, "/").replace(/\/+$/, "");
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  const targetNorm = norm(targetPath);
+  for (const root of roots) {
+    const rootNorm = norm(root);
+    if (!rootNorm) continue;
+    if (targetNorm === rootNorm || targetNorm.startsWith(rootNorm + "/")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isUserAttachedFile(filePath, absPath) {
   const normalized = (absPath || filePath || "").replace(/\\/g, "/").toLowerCase();
   return (
@@ -563,7 +597,11 @@ function isUserAttachedFile(filePath, absPath) {
   );
 }
 
-/** Exempt Antigravity's own skills, rules, and builtin manuals so agents can read instructions whole */
+const AGENT_PLUGIN_INSTRUCTION_RE =
+  /(?:^|\/)(?:\.gemini\/config|\.agents)\/plugins\/[^/]+\/(?:skills|rules|agents)\//;
+const LEGACY_AGENT_INSTRUCTION_RE = /(?:^|\/)\.agent\/(?:skills|rules|agents)\//;
+
+/** Exempt Antigravity's own skills, rules, agents, and builtin manuals so agents can read instructions whole */
 export function isAgentInstructionFile(filePath, absPath) {
   const raw = (absPath || filePath || "").replace(/\\/g, "/");
   const lower = raw.toLowerCase();
@@ -575,8 +613,14 @@ export function isAgentInstructionFile(filePath, absPath) {
     lower.includes("/.gemini/antigravity/builtin/") ||
     lower.includes("/.gemini/config/skills/") ||
     lower.includes("/.gemini/config/rules/") ||
+    lower.includes("/.gemini/config/agents/") ||
+    lower.includes("/.gemini/antigravity-cli/skills/") ||
+    lower.includes("/.gemini/skills/") ||
     lower.includes("/.agents/skills/") ||
-    lower.includes("/.agents/rules/")
+    lower.includes("/.agents/rules/") ||
+    lower.includes("/.agents/agents/") ||
+    AGENT_PLUGIN_INSTRUCTION_RE.test(lower) ||
+    LEGACY_AGENT_INSTRUCTION_RE.test(lower)
   );
 }
 
@@ -616,41 +660,7 @@ function isBinaryFile(absPath, ext, readCtx = null) {
   return false;
 }
 
-export function resolveSharedSessionId(payload = {}) {
-  return (
-    payload.rootConversationId ||
-    payload.root_conversation_id ||
-    payload.common?.rootConversationId ||
-    payload.common?.root_conversation_id ||
-    payload.parentConversationId ||
-    payload.parent_conversation_id ||
-    payload.common?.parentConversationId ||
-    payload.common?.parent_conversation_id ||
-    payload.conversationId ||
-    payload.conversation_id ||
-    payload.common?.conversationId ||
-    payload.common?.conversation_id ||
-    payload.sessionId ||
-    payload.session_id ||
-    process.env.ANTIGRAVITY_ROOT_CONVERSATION_ID ||
-    process.env.ANTIGRAVITY_PARENT_CONVERSATION_ID ||
-    process.env.ANTIGRAVITY_CONVERSATION_ID ||
-    "default"
-  );
-}
-
-export function resolveDirectConversationId(payload = {}, env = process.env) {
-  return (
-    payload.conversationId ||
-    payload.conversation_id ||
-    payload.common?.conversationId ||
-    payload.common?.conversation_id ||
-    payload.sessionId ||
-    payload.session_id ||
-    env?.ANTIGRAVITY_CONVERSATION_ID ||
-    "default"
-  );
-}
+export { resolveSharedSessionId, resolveDirectConversationId };
 
 export function hasExplicitConversationId(payload = {}, env = process.env) {
   const raw =
@@ -666,50 +676,79 @@ export function hasExplicitConversationId(payload = {}, env = process.env) {
 }
 
 const SUBAGENT_ROLE_GUARD_RE =
-  /(?:^|[-_\s/])(?:sub[-_]?agent|worker|research(?:er)?|verifier|review(?:er)?|explor(?:er|e)|audit(?:or)?|investigat(?:or)?|browser|image[-_]?generator)(?:$|[-_\s/])|^(?:DeepCoder|DeepInvestigator)[A-Za-z0-9_-]*$/i;
-const PRIMARY_HOST_ROLE_RE = /^(?:antigravity|main|default|primary|chat|user|assistant|cascade)$/i;
+  /(?:^|[-_\s/])(?:sub[-_]?agent|worker|monitor|swarm|research(?:er)?|verifier|review(?:er)?|explor(?:er|e)|audit(?:or)?|investigat(?:or)?|browser|image[-_]?generator)(?:$|[-_\s/])|^(?:DeepCoder|DeepInvestigator)[A-Za-z0-9_-]*$/i;
+const PRIMARY_HOST_ROLE_RE = /^(?:antigravity|main|default|primary|chat|user|assistant|cascade|coordinator)$/i;
 
 export function isSubagentReadPayload(payload = {}, env = process.env) {
   if (env?.ANTIGRAVITY_PARENT_CONVERSATION_ID) return true;
   const envSub = String(env?.ANTIGRAVITY_SUBAGENT || "").trim().toLowerCase();
   if (envSub === "1" || envSub === "true") return true;
+  const envSwarmWorker = String(env?.ANTIGRAVITY_SWARM_WORKER || "").trim().toLowerCase();
+  if (envSwarmWorker === "1" || envSwarmWorker === "true") return true;
   if (!payload || typeof payload !== "object") return false;
-  if (payload.subagent === true || payload.isSubagent === true || payload.is_subagent === true) return true;
-  if (
-    (typeof payload.subagentId === "string" && payload.subagentId.trim()) ||
-    (typeof payload.subagent_id === "string" && payload.subagent_id.trim())
-  ) {
-    return true;
-  }
-  const directDepth = Number(payload.nestingDepth ?? payload.nesting_depth);
-  if (Number.isFinite(directDepth) && directDepth > 0) return true;
-  if (payload.metadata && typeof payload.metadata === "object") {
-    const metaDepth = Number(payload.metadata.nestingDepth ?? payload.metadata.nesting_depth);
+  const common = payload.common && typeof payload.common === "object" && !Array.isArray(payload.common) ? payload.common : null;
+  const meta = payload.metadata && typeof payload.metadata === "object" && !Array.isArray(payload.metadata) ? payload.metadata : null;
+  for (const bag of [payload, common, meta]) {
+    if (!bag) continue;
     if (
-      payload.metadata.subagent === true ||
-      payload.metadata.isSubagent === true ||
-      payload.metadata.is_subagent === true ||
-      (typeof payload.metadata.subagentId === "string" && payload.metadata.subagentId.trim()) ||
-      (typeof payload.metadata.subagent_id === "string" && payload.metadata.subagent_id.trim()) ||
-      payload.metadata.parentConversationId ||
-      payload.metadata.parent_conversation_id ||
-      payload.metadata.parentSessionId ||
-      payload.metadata.parent_session_id ||
-      (Number.isFinite(metaDepth) && metaDepth > 0)
+      bag.subagent === true ||
+      bag.isSubagent === true ||
+      bag.is_subagent === true ||
+      bag.swarmWorker === true ||
+      bag.isSwarmWorker === true ||
+      bag.is_swarm_worker === true
+    ) {
+      return true;
+    }
+    if (
+      (typeof bag.subagentId === "string" && bag.subagentId.trim()) ||
+      (typeof bag.subagent_id === "string" && bag.subagent_id.trim())
+    ) {
+      return true;
+    }
+    const workerName = [bag.workerName, bag.worker_name, bag.rosterName, bag.roster_name]
+      .find((v) => typeof v === "string" && v.trim());
+    if (workerName && !PRIMARY_HOST_ROLE_RE.test(workerName.trim())) {
+      return true;
+    }
+    const swarmObj = bag.swarm && typeof bag.swarm === "object" && !Array.isArray(bag.swarm) ? bag.swarm : null;
+    if (swarmObj) {
+      if (swarmObj.isWorker === true || swarmObj.is_worker === true) return true;
+      const swRole = typeof swarmObj.role === "string" ? swarmObj.role.trim() : "";
+      if (swRole && !PRIMARY_HOST_ROLE_RE.test(swRole) && SUBAGENT_ROLE_GUARD_RE.test(swRole)) return true;
+      const swName = [swarmObj.workerName, swarmObj.worker_name, swarmObj.name]
+        .find((v) => typeof v === "string" && v.trim());
+      if (swName && !PRIMARY_HOST_ROLE_RE.test(swName.trim()) && swRole.toLowerCase() !== "coordinator") {
+        return true;
+      }
+    }
+    const depth = Number(bag.nestingDepth ?? bag.nesting_depth);
+    if (Number.isFinite(depth) && depth > 0) return true;
+    if (
+      bag.parentConversationId ||
+      bag.parent_conversation_id ||
+      bag.parentSessionId ||
+      bag.parent_session_id
     ) {
       return true;
     }
   }
-  if (payload.parentConversationId || payload.parent_conversation_id || payload.parentSessionId || payload.parent_session_id) {
-    return true;
-  }
   const rootId =
     payload.rootConversationId ||
     payload.root_conversation_id ||
-    payload.metadata?.rootConversationId ||
-    payload.metadata?.root_conversation_id ||
+    common?.rootConversationId ||
+    common?.root_conversation_id ||
+    meta?.rootConversationId ||
+    meta?.root_conversation_id ||
     "";
-  const convId = payload.conversationId || payload.conversation_id || payload.sessionId || payload.session_id || "";
+  const convId =
+    payload.conversationId ||
+    payload.conversation_id ||
+    common?.conversationId ||
+    common?.conversation_id ||
+    payload.sessionId ||
+    payload.session_id ||
+    "";
   if (rootId && convId && rootId !== convId) return true;
   const roleCandidates = [
     payload.role,
@@ -719,17 +758,26 @@ export function isSubagentReadPayload(payload = {}, env = process.env) {
     payload.agent_type,
     payload.agentName,
     payload.agent_name,
+    payload.swarmRole,
+    payload.swarm_role,
     payload.sessionType,
     payload.session_type,
     payload.sessionKind,
     payload.session_kind,
-    payload.metadata?.role,
-    payload.metadata?.agentRole,
-    payload.metadata?.agent_role,
-    payload.metadata?.agentType,
-    payload.metadata?.agent_type,
-    payload.metadata?.agentName,
-    payload.metadata?.agent_name
+    common?.role,
+    common?.agentName,
+    common?.agent_name,
+    common?.swarmRole,
+    common?.swarm_role,
+    meta?.role,
+    meta?.agentRole,
+    meta?.agent_role,
+    meta?.agentType,
+    meta?.agent_type,
+    meta?.agentName,
+    meta?.agent_name,
+    meta?.swarmRole,
+    meta?.swarm_role
   ];
   for (const candidate of roleCandidates) {
     if (typeof candidate === "string" && candidate.trim()) {
@@ -880,25 +928,30 @@ function sha256Text(text) {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-/** Measure UTF-8 byte length of 1-based inclusive line range [startLine..endLine] (bounded <=2 MB streaming for huge files) */
-function measureLineRangeBytes(absPath, startLine, endLine, fileSize, fallbackBytes, readCtx = null) {
-  if (endLine === null || endLine === undefined) return fallbackBytes;
+/** Measure UTF-8 byte length of 1-based inclusive line range [startLine..endLine] with exactness metadata */
+function measureLineRangeDetailed(absPath, startLine, endLine, fileSize, fallbackBytes, readCtx = null) {
+  if (endLine === null || endLine === undefined) {
+    return { bytes: fallbackBytes, exact: false, kind: "fallback" };
+  }
   const sLine = Math.max(1, Number(startLine) || 1);
   const eLine = Number(endLine);
-  if (!Number.isFinite(eLine) || eLine < sLine) return 0;
+  if (!Number.isFinite(eLine) || eLine < sLine) {
+    return { bytes: 0, exact: false, kind: "fallback" };
+  }
   const cacheKey = `${sLine}:${eLine}`;
   if (readCtx && readCtx._rangeBytesCache.has(cacheKey)) {
-    return readCtx._rangeBytesCache.get(cacheKey);
+    const cached = readCtx._rangeBytesCache.get(cacheKey);
+    if (cached && typeof cached === "object") return cached;
   }
-  const memo = (val) => {
-    if (readCtx) readCtx._rangeBytesCache.set(cacheKey, val);
-    return val;
+  const memo = (res) => {
+    if (readCtx) readCtx._rangeBytesCache.set(cacheKey, res);
+    return res;
   };
   try {
     if (fileSize <= MAX_SLICE_MEASURE_BYTES) {
       const buf = readCtx ? readCtx.getBuffer() : fs.readFileSync(absPath);
-      if (!buf) return fallbackBytes;
-      if (buf.length === 0) return memo(0);
+      if (!buf) return { bytes: fallbackBytes, exact: false, kind: "fallback" };
+      if (buf.length === 0) return memo({ bytes: 0, exact: true, kind: "exact" });
       let lineNum = 1;
       let rangeStart = sLine === 1 ? 0 : null;
       let rangeEnd = buf.length;
@@ -914,8 +967,8 @@ function measureLineRangeBytes(absPath, startLine, endLine, fileSize, fallbackBy
           }
         }
       }
-      if (rangeStart === null) return memo(0);
-      return memo(Math.max(0, rangeEnd - rangeStart));
+      if (rangeStart === null) return memo({ bytes: 0, exact: true, kind: "exact" });
+      return memo({ bytes: Math.max(0, rangeEnd - rangeStart), exact: true, kind: "exact" });
     }
 
     // Bounded streaming scan (<= 2 MB) eliminates the >2 MB && sLine > 1 blind spot without risking OOM
@@ -927,6 +980,7 @@ function measureLineRangeBytes(absPath, startLine, endLine, fileSize, fallbackBy
     let lineNum = 1;
     let rangeStart = sLine === 1 ? 0 : null;
     let rangeEnd = null;
+    let hitCap = false;
     try {
       while (scannedBytes < MAX_SLICE_MEASURE_BYTES) {
         const toRead = Math.min(CHUNK_SIZE, MAX_SLICE_MEASURE_BYTES - scannedBytes);
@@ -949,6 +1003,7 @@ function measureLineRangeBytes(absPath, startLine, endLine, fileSize, fallbackBy
         if (rangeEnd !== null) break;
         if (rangeStart !== null && scannedBytes - rangeStart > 262144) {
           rangeEnd = scannedBytes;
+          hitCap = true;
           break;
         }
       }
@@ -956,17 +1011,39 @@ function measureLineRangeBytes(absPath, startLine, endLine, fileSize, fallbackBy
       fs.closeSync(fd);
     }
     if (rangeStart !== null) {
-      return memo(Math.max(0, (rangeEnd !== null ? rangeEnd : scannedBytes) - rangeStart));
+      if (rangeEnd !== null && !hitCap) {
+        return memo({ bytes: Math.max(0, rangeEnd - rangeStart), exact: true, kind: "exact" });
+      }
+      if (scannedBytes >= fileSize && !hitCap) {
+        return memo({ bytes: Math.max(0, scannedBytes - rangeStart), exact: true, kind: "exact" });
+      }
+      const partialBytes = Math.max(0, (rangeEnd !== null ? rangeEnd : scannedBytes) - rangeStart);
+      if (hitCap) {
+        return memo({ bytes: partialBytes, exact: false, kind: "lower_bound" });
+      }
+      const avgLineBytes = scannedBytes / Math.max(1, scannedNewlines + 1);
+      const remainingLines = Math.max(1, eLine - lineNum + 1);
+      const estTotal = Math.min(fileSize, Math.round(partialBytes + avgLineBytes * remainingLines));
+      return memo({ bytes: Math.max(partialBytes, estTotal), exact: false, kind: "lower_bound" });
     }
     if (scannedBytes >= fileSize) {
-      return memo(0);
+      return memo({ bytes: 0, exact: true, kind: "exact" });
     }
     const avgLineBytes = scannedBytes / Math.max(1, scannedNewlines + 1);
     const span = Math.max(1, eLine - sLine + 1);
-    return memo(Math.max(fallbackBytes, Math.min(fileSize, Math.round(avgLineBytes * span))));
+    return memo({
+      bytes: Math.max(fallbackBytes, Math.min(fileSize, Math.round(avgLineBytes * span))),
+      exact: false,
+      kind: "estimated"
+    });
   } catch {
-    return fallbackBytes;
+    return { bytes: fallbackBytes, exact: false, kind: "fallback" };
   }
+}
+
+/** Measure UTF-8 byte length of 1-based inclusive line range [startLine..endLine] (bounded <=2 MB streaming for huge files) */
+function measureLineRangeBytes(absPath, startLine, endLine, fileSize, fallbackBytes, readCtx = null) {
+  return measureLineRangeDetailed(absPath, startLine, endLine, fileSize, fallbackBytes, readCtx).bytes;
 }
 
 /** Measure remaining UTF-8 bytes from 1-based startLine to EOF (used for open-ended StartLine continuations) */
@@ -1173,35 +1250,6 @@ export function buildCliFilterRewrite(commandLine, sessionId = "default", cwd = 
     rewrittenCommand: `node "${scriptPosix}" --rule ${matched.rule.id} --b64 ${b64} --orig-b64 ${origB64} --session ${sessB64}${noteFlag}`,
     note: matched.note
   };
-}
-
-function readStdin(timeoutMs = 1500) {
-  return new Promise((resolve) => {
-    let data = "";
-    let settled = false;
-    const onData = (chunk) => {
-      data += chunk;
-    };
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      process.stdin.off("data", onData);
-      process.stdin.off("end", done);
-      process.stdin.off("error", done);
-      try {
-        process.stdin.pause();
-        process.stdin.unref?.();
-      } catch {}
-      resolve(data);
-    };
-    const timer = setTimeout(done, timeoutMs);
-    timer.unref();
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", onData);
-    process.stdin.on("end", done);
-    process.stdin.on("error", done);
-  });
 }
 
 function extractFileDumpTargets(cmdAfterVerb) {
@@ -1455,7 +1503,17 @@ function parseLeadingLooseGitSubcommand(cmd) {
   return null;
 }
 
-function inspectSingleCommandSegment({ commandLine, cwd, sessionId, shellDumpMaxBytes, sensitiveGuardMode, secMod }) {
+const PS_LOOP_VAR_TARGET_RE = /^\$(?:_|[A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+
+function inspectSingleCommandSegment({
+  commandLine,
+  cwd,
+  sessionId,
+  shellDumpMaxBytes,
+  sensitiveGuardMode,
+  secMod,
+  parentContext = null
+}) {
   const cleanCmd = cleanStringArg(commandLine);
   if (!cleanCmd) return { shouldDeny: false };
 
@@ -1549,11 +1607,18 @@ function inspectSingleCommandSegment({ commandLine, cwd, sessionId, shellDumpMax
     }
 
     const hasLimiter =
-      /(-Head|-TotalCount|-First|-Tail)\s+\d+/i.test(unquotedNoStderr) ||
-      /\|\s*(head|Select-Object|select\s+(-[a-zA-Z]+\s+)*-First|more|Out-Null|Set-Content|Out-File)\b/i.test(unquotedNoStderr) ||
-      />\s*[^>]/i.test(unquotedNoStderr);
+      /(-Head|-TotalCount|-First|-Tail|-Last)\s+\d+/i.test(unquotedNoStderr) ||
+      /\|\s*(head|tail|Select-Object|select\s+(-[a-zA-Z]+\s+)*-(?:First|Last|Index)|Measure-Object|measure|Group-Object|group|more|Out-Null|Set-Content|Add-Content|Out-File)\b/i.test(
+        unquotedNoStderr
+      ) ||
+      />\s*[^>]/i.test(unquotedNoStderr) ||
+      Boolean(parentContext?.isScalarOutput || parentContext?.isOuterLimitedPipe);
 
     if (hasLimiter) return { shouldDeny: false };
+
+    const hasFilteredLoopPipe =
+      /\|\s*(Select-String|sls)\b/i.test(unquotedNoStderr) ||
+      Boolean(parentContext?.hasOuterSummaryLimiter);
 
     let cumulativeNonExemptBytes = 0;
     for (const rawTarget of rawTargets) {
@@ -1597,6 +1662,13 @@ function inspectSingleCommandSegment({ commandLine, cwd, sessionId, shellDumpMax
       } catch {}
 
       if (!checked) {
+        const candidateVar = (cleanTarget || rawTarget || "").trim();
+        if (
+          PS_LOOP_VAR_TARGET_RE.test(candidateVar) &&
+          (parentContext?.isCapturedExpr || hasFilteredLoopPipe)
+        ) {
+          continue;
+        }
         return {
           shouldDeny: true,
           reason:
@@ -1657,12 +1729,17 @@ function extractBalancedParens(str, openParenIdx) {
 function extractNestedShellCommands(seg) {
   const nested = [];
   if (!seg || typeof seg !== "string") return nested;
+  const pushNested = (inner, ctx = null) => {
+    if (inner && inner !== seg) {
+      nested.push({ command: inner, ctx });
+    }
+  };
 
   // 1. Inline cmd.exe `/c ...`
   const cmdMatch = /^(?:.*[\\/])?cmd(?:\.exe)?\s+(?:\/[dDsSqQ]\s+)*\/[cC]\s+([\s\S]+)$/i.exec(seg);
   if (cmdMatch && cmdMatch[1]) {
     const inner = unquoteShellScriptArg(cmdMatch[1]);
-    if (inner && inner !== seg) nested.push(inner);
+    pushNested(inner);
   }
 
   // 2. Inline PowerShell / POSIX shell `-Command` / `-c`
@@ -1687,7 +1764,7 @@ function extractNestedShellCommands(seg) {
       if ((isPs && (lowerTok === "-command" || lowerTok === "-c")) || (!isPs && tok === "-c")) {
         const rawRest = seg.slice(pos).trim();
         const inner = unquoteShellScriptArg(rawRest);
-        if (inner && inner !== seg) nested.push(inner);
+        pushNested(inner);
         break;
       }
       if (isPs && psValFlags.has(lowerTok)) {
@@ -1724,7 +1801,7 @@ function extractNestedShellCommands(seg) {
         if (seg[j] === "$" && seg[j + 1] === "(") {
           const sub = extractBalancedParens(seg, j + 1);
           if (sub) {
-            if (sub.inner) nested.push(sub.inner);
+            if (sub.inner) pushNested(sub.inner);
             j = sub.endIdx;
             continue;
           }
@@ -1737,7 +1814,7 @@ function extractNestedShellCommands(seg) {
     if (ch === "$" && seg[i + 1] === "(") {
       const sub = extractBalancedParens(seg, i + 1);
       if (sub) {
-        if (sub.inner) nested.push(sub.inner);
+        if (sub.inner) pushNested(sub.inner);
         i = sub.endIdx;
         continue;
       }
@@ -1745,7 +1822,24 @@ function extractNestedShellCommands(seg) {
     if (ch === "(") {
       const sub = extractBalancedParens(seg, i);
       if (sub) {
-        if (sub.inner) nested.push(sub.inner);
+        if (sub.inner) {
+          const beforeParen = seg.slice(0, i);
+          const afterParen = seg.slice(sub.endIdx);
+          const isScalarOutput = /^\s*\.(?:Count|Length|Lines|LongLength)\b/i.test(afterParen);
+          const isOuterLimitedPipe =
+            /^\s*\|\s*(?:head|tail|Select-Object|select\s+(?:-[a-zA-Z]+\s+)*-(?:First|Last|Index)|Measure-Object|measure|Group-Object|group|more|Out-Null|Set-Content|Add-Content|Out-File)\b/i.test(
+              afterParen
+            );
+          const isCapturedExpr =
+            isScalarOutput ||
+            isOuterLimitedPipe ||
+            /(?:^|[;{])\s*\$[A-Za-z_][A-Za-z0-9_]*\s*=\s*@?\s*$/.test(beforeParen) ||
+            /(?:::[A-Za-z_][A-Za-z0-9_]*|\.[A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*$/.test(beforeParen) ||
+            /^\s*(?:\.[A-Za-z_][A-Za-z0-9_]*\s*\(|\[|-(?:c|i)?(?:match|notmatch|like|notlike|eq|ne|contains|in)\b)/i.test(
+              afterParen
+            );
+          pushNested(sub.inner, { isScalarOutput, isOuterLimitedPipe, isCapturedExpr });
+        }
         i = sub.endIdx;
         continue;
       }
@@ -1756,11 +1850,25 @@ function extractNestedShellCommands(seg) {
   return nested;
 }
 
-function inspectCommandRecursive({ commandLine, cwd, sessionId, shellDumpMaxBytes, effSensMode, secMod, depth }) {
+function inspectCommandRecursive({
+  commandLine,
+  cwd,
+  sessionId,
+  shellDumpMaxBytes,
+  effSensMode,
+  secMod,
+  depth,
+  parentContext = null
+}) {
   if (!commandLine || typeof commandLine !== "string" || depth > 3) {
     return { shouldDeny: false };
   }
   const cleanCmd = cleanStringArg(commandLine);
+  const unquotedFull = stripQuotedCommandLiterals(cleanCmd);
+  const hasOuterSummaryLimiter =
+    /\|\s*(?:Measure-Object|measure|Group-Object|group|Select-Object\s+[^|;\r\n]*-(?:First|Last|Index)|select\s+[^|;\r\n]*-(?:First|Last|Index)|Out-Null|Set-Content|Out-File)\b/i.test(
+      unquotedFull
+    );
   const segments = splitTopLevelCommandSegments(cleanCmd);
   if (segments.length === 0) return { shouldDeny: false };
 
@@ -1777,27 +1885,36 @@ function inspectCommandRecursive({ commandLine, cwd, sessionId, shellDumpMaxByte
       }
       continue;
     }
+    const segContext = parentContext
+      ? { ...parentContext, hasOuterSummaryLimiter: Boolean(parentContext.hasOuterSummaryLimiter || hasOuterSummaryLimiter) }
+      : { hasOuterSummaryLimiter };
     const res = inspectSingleCommandSegment({
       commandLine: seg,
       cwd: activeCwd,
       sessionId,
       shellDumpMaxBytes,
       sensitiveGuardMode: effSensMode,
-      secMod
+      secMod,
+      parentContext: segContext
     });
     if (res.shouldDeny) return res;
 
     if (depth < 3) {
       const nestedCmds = extractNestedShellCommands(seg);
-      for (const nestedCmd of nestedCmds) {
+      for (const nestedItem of nestedCmds) {
+        const mergedCtx = {
+          ...(nestedItem.ctx || {}),
+          hasOuterSummaryLimiter: Boolean(segContext.hasOuterSummaryLimiter || nestedItem.ctx?.isOuterLimitedPipe)
+        };
         const nestedRes = inspectCommandRecursive({
-          commandLine: nestedCmd,
+          commandLine: nestedItem.command,
           cwd: activeCwd,
           sessionId,
           shellDumpMaxBytes,
           effSensMode,
           secMod,
-          depth: depth + 1
+          depth: depth + 1,
+          parentContext: mergedCtx
         });
         if (nestedRes.shouldDeny) return nestedRes;
       }
@@ -1827,55 +1944,71 @@ export function inspectCommand({ commandLine, cwd, sessionId, sensitiveGuardMode
   });
 }
 
-let claudeInput;
 let outlineModule;
 function ensureCodeOutlineModule() {
   return outlineModule ??= import("../context/lib/code-outline.js");
 }
-function writeHookVerdict(verdict) {
-  let output = verdict;
-  if (claudeInput !== undefined) {
-    output = {};
-    if (verdict.decision === "deny") {
-      output.hookSpecificOutput = { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: verdict.reason };
-    } else if (verdict.overwrite) {
-      output.hookSpecificOutput = { hookEventName: "PreToolUse", updatedInput: { ...claudeInput, ...verdict.overwrite } };
-    }
+
+function normalizePreToolPayload(rawPayload) {
+  if (!rawPayload || typeof rawPayload !== "object") {
+    return { payload: null, bridgeInput: undefined, bridgeToolName: "" };
   }
-  process.stdout.write(JSON.stringify(output) + "\n");
-}
-
-function finishAllow() {
-  closeSharedStore();
-  writeHookVerdict({ decision: "allow" });
-  process.exit(0);
-}
-
-async function main() {
-  enableVersionedCompileCache();
-
-  const rawInput = await readStdin();
-  if (!rawInput.trim()) return finishAllow();
-
-  let payload;
-  try {
-    payload = JSON.parse(rawInput);
-  } catch {
-    return finishAllow();
-  }
-
+  const payload = { ...rawPayload };
+  let bridgeInput;
+  let bridgeToolName = "";
   if (!payload.toolCall && (payload.hook_event_name === "PreToolUse" || typeof payload.tool_name === "string")) {
-    claudeInput = payload.tool_input || {};
-    const start = Math.max(1, Number(claudeInput.offset) || 1);
-    if (payload.tool_name === "Read") {
-      payload.toolCall = { name: "read_file", args: { Path: claudeInput.file_path,
-        ...(claudeInput.offset || claudeInput.limit ? { StartLine: start } : {}),
-        ...(claudeInput.limit > 0 ? { EndLine: start + claudeInput.limit - 1 } : {}) } };
-    } else if (payload.tool_name === "Bash") {
-      payload.toolCall = { name: "run_command", args: claudeInput };
+    bridgeInput = payload.tool_input || {};
+    bridgeToolName = String(payload.tool_name || "");
+    const lowerTool = bridgeToolName.toLowerCase();
+    const start = Math.max(1, Number(bridgeInput.offset) || 1);
+    if (lowerTool === "read") {
+      payload.toolCall = {
+        name: "read_file",
+        args: {
+          Path: bridgeInput.file_path ?? bridgeInput.path,
+          ...(bridgeInput.offset || bridgeInput.limit ? { StartLine: start } : {}),
+          ...(bridgeInput.limit > 0 ? { EndLine: start + bridgeInput.limit - 1 } : {})
+        }
+      };
+    } else if (lowerTool === "bash" || lowerTool === "pwsh") {
+      payload.toolCall = { name: "run_command", args: bridgeInput };
+      if (typeof bridgeInput.workdir === "string" && bridgeInput.workdir.trim()) {
+        const baseCwd = payload.cwd || process.cwd();
+        payload.cwd = path.isAbsolute(bridgeInput.workdir.trim())
+          ? bridgeInput.workdir.trim()
+          : path.resolve(baseCwd, bridgeInput.workdir.trim());
+      }
     }
   }
-  if (payload.common?.conversationId && !payload.conversationId) payload.conversationId = payload.common.conversationId;
+  if (payload.common?.conversationId && !payload.conversationId) {
+    payload.conversationId = payload.common.conversationId;
+  }
+  return { payload, bridgeInput, bridgeToolName };
+}
+
+function formatHookVerdict(verdict, bridgeInput) {
+  if (bridgeInput !== undefined) {
+    const output = {};
+    if (verdict.decision === "deny") {
+      output.hookSpecificOutput = {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason: verdict.reason
+      };
+    } else if (verdict.overwrite) {
+      output.hookSpecificOutput = {
+        hookEventName: "PreToolUse",
+        updatedInput: { ...bridgeInput, ...verdict.overwrite }
+      };
+    }
+    return output;
+  }
+  return verdict;
+}
+
+export async function evaluatePreToolPayload(rawPayload) {
+  const { payload, bridgeInput, bridgeToolName } = normalizePreToolPayload(rawPayload);
+  if (!payload) return { verdict: { decision: "allow" }, bridgeInput };
   const toolCall = payload.toolCall || {};
   const toolName = toolCall.name || "";
   const args = toolCall.args || {};
@@ -1888,34 +2021,45 @@ async function main() {
   const cfgSnapshot = getConfigSnapshot();
   const effectiveCfg = cfgSnapshot.values;
 
+  const done = (verdict) => ({ verdict, bridgeInput });
+
   // 0-SQLite fast path: bypass DB & heavy module loading entirely for unconditionally allowed tools/files
   if (toolName !== "read_file" && toolName !== "view_file" && toolName !== "run_command") {
-    return finishAllow();
+    return done({ decision: "allow" });
   }
 
   let preParsedRead = null;
   if (toolName === "read_file" || toolName === "view_file") {
     if (!effectiveCfg.readHook) {
-      return finishAllow();
+      return done({ decision: "allow" });
     }
-    const rawFilePath = args.Path || args.path || args.filePath || args.AbsolutePath || args.absolutePath || "";
+    const rawFilePath = args.Path || args.path || args.file_path || args.filePath || args.AbsolutePath || args.absolutePath || "";
     const filePath = cleanFilePath(rawFilePath);
     if (!filePath) {
-      return finishAllow();
+      return done({ decision: "allow" });
     }
     const absPath = path.isAbsolute(filePath) ? filePath : path.resolve(cwd, filePath);
     const ext = path.extname(absPath).toLowerCase();
     const guardActive = (effectiveCfg.sensitiveFileGuard || "off") !== "off";
+    const isViewFilePageRange =
+      toolName === "view_file" &&
+      ((args.StartPage !== undefined && args.StartPage !== null && String(args.StartPage).trim() !== "") ||
+        (args.EndPage !== undefined && args.EndPage !== null && String(args.EndPage).trim() !== "") ||
+        (args.startPage !== undefined && args.startPage !== null && String(args.startPage).trim() !== "") ||
+        (args.endPage !== undefined && args.endPage !== null && String(args.endPage).trim() !== ""));
     if (
       !guardActive &&
       (isUserAttachedFile(rawFilePath, absPath) ||
         isAgentInstructionFile(rawFilePath, absPath) ||
-        BINARY_EXTENSIONS.has(ext))
+        BINARY_EXTENSIONS.has(ext) ||
+        isViewFilePageRange)
     ) {
-      return finishAllow();
+      return done({ decision: "allow" });
     }
-    preParsedRead = { rawFilePath, filePath, absPath, ext };
+    preParsedRead = { rawFilePath, filePath, absPath, ext, isViewFilePageRange };
   }
+
+  try {
 
   // Load ContextModeStore (and filter-rules for run_command) AFTER enableVersionedCompileCache()
   // so V8 bytecode caching captures these heavy modules on every guarded invocation.
@@ -1952,9 +2096,9 @@ async function main() {
       return false;
     }
     try {
-      const wl = await ensureWatchdogLease();
+      const wlCore = await ensureWatchdogLeaseCore();
       const st = getSharedStore();
-      const existingLease = typeof wl.readWatchdogLease === "function" ? wl.readWatchdogLease(st, directConvId) : null;
+      const existingLease = typeof wlCore.readWatchdogLease === "function" ? wlCore.readWatchdogLease(st, directConvId) : null;
       if (existingLease) {
         if (
           existingLease.isSubagent === true ||
@@ -1972,15 +2116,16 @@ async function main() {
       }
       const allowDefaultSummaryDb =
         Boolean(process.env.AGY_DART_SUMMARY_DB_PATH) || cfgSnapshot.sources.dbPath === "default";
+      const wlSummaries = await ensureWatchdogSummaries();
       const txPath =
         (typeof payload.transcriptPath === "string" && payload.transcriptPath.trim()) ||
         (typeof payload.transcript_path === "string" && payload.transcript_path.trim()) ||
         existingLease?.transcriptPath ||
-        (typeof wl.resolveCandidateTranscriptPath === "function"
-          ? wl.resolveCandidateTranscriptPath(directConvId, { allowDefaultDb: allowDefaultSummaryDb })
+        (typeof wlSummaries.resolveCandidateTranscriptPath === "function"
+          ? wlSummaries.resolveCandidateTranscriptPath(directConvId, { allowDefaultDb: allowDefaultSummaryDb })
           : "");
       if (allowDefaultSummaryDb || txPath) {
-        const summary = wl.lookupConversationSummary?.(directConvId, {
+        const summary = wlSummaries.lookupConversationSummary?.(directConvId, {
           transcriptPath: txPath,
           allowDefaultDb: allowDefaultSummaryDb,
           checkSubagent: true,
@@ -1996,9 +2141,12 @@ async function main() {
           return false;
         }
       }
-      if (txPath && wl.detectSubagentFromTranscriptFile?.(txPath)) {
-        independentSubagentResolved = true;
-        return true;
+      if (txPath) {
+        const wlTx = await ensureWatchdogTranscript();
+        if (wlTx.detectSubagentFromTranscriptFile?.(txPath)) {
+          independentSubagentResolved = true;
+          return true;
+        }
       }
     } catch {}
     independentSubagentResolved = false;
@@ -2010,7 +2158,7 @@ async function main() {
     try {
       const st = getSharedStore();
       if (typeof st.isWatchdogEnabled === "function" && !st.isWatchdogEnabled()) return;
-      const wl = await ensureWatchdogLease();
+      const wl = await ensureWatchdogLeaseCore();
       if (isSubagentCall && directConvId === sessionId && !subagentId && independentSubagentResolved === null) {
         await isIndependentSubagentRead();
       }
@@ -2038,7 +2186,7 @@ async function main() {
 
   if (isProtectionPaused(sessionId)) {
     await touchWatchdogPreTool("allow");
-    return finishAllow();
+    return done({ decision: "allow" });
   }
 
   // 1. Guard read_file / view_file (unless disabled via env/config for ultra-low-latency mode B)
@@ -2072,7 +2220,7 @@ async function main() {
       } catch {}
       if (rawStat) {
         if (!rawStat.isFile()) {
-          return finishAllow();
+          return done({ decision: "allow" });
         }
         const stat = {
           size: Number(rawStat.size),
@@ -2109,9 +2257,7 @@ async function main() {
                   key: "sensitive_file"
                 });
                 await touchWatchdogPreTool("deny");
-                closeSharedStore();
-                writeHookVerdict({ decision: "deny", reason });
-                process.exit(0);
+                return done({ decision: "deny", reason });
               }
               const sensTtlMs =
                 confirmScope.ttlMs === LARGE_READ_CONFIRM_TTL_MS
@@ -2133,9 +2279,7 @@ async function main() {
                   key: "sensitive_file_warn"
                 });
                 await touchWatchdogPreTool("deny");
-                closeSharedStore();
-                writeHookVerdict({ decision: "deny", reason });
-                process.exit(0);
+                return done({ decision: "deny", reason });
               } else if (confirmScope.consumeOnAllow) {
                 try {
                   getSharedStore().deleteMeta(confirmKey);
@@ -2145,18 +2289,19 @@ async function main() {
           }
         }
 
-        // Tier 0: unconditional allow (attachments, instruction files, binary files)
+        // Tier 0: unconditional allow (attachments, instruction files, binary files, view_file page ranges)
         if (
           isUserAttachedFile(preParsedRead.rawFilePath, absPath) ||
           isAgentInstructionFile(preParsedRead.rawFilePath, absPath) ||
-          BINARY_EXTENSIONS.has(ext)
+          BINARY_EXTENSIONS.has(ext) ||
+          preParsedRead.isViewFilePageRange
         ) {
-          return finishAllow();
+          return done({ decision: "allow" });
         }
 
         const isBinary = isBinaryFile(absPath, ext, readCtx);
         if (isBinary) {
-          return finishAllow();
+          return done({ decision: "allow" });
         }
 
         // Prepare Three-State Read Cache state upfront so cache hits run BEFORE Section 1a (eliminates 3-strike trap!)
@@ -2467,8 +2612,8 @@ async function main() {
                   });
                   const rangeLabel = effectiveEndLine !== null ? `lines ${startLine}-${effectiveEndLine}` : "full file";
                   const dedupReason =
-                    `[agy-dart read-dedup] '${filePath}' (${rangeLabel}, ~${formatBytes(estBytes)}) was already read unchanged earlier in this session ` +
-                    `(mtime & size identical). Reuse the copy already in context to save tokens; if context was compacted and you truly need a fresh copy, call ${toolName} once more to bypass.`;
+                    `[agy-dart read-dedup] '${filePath}' (${rangeLabel}, ~${formatBytes(estBytes)}) was already allowed unchanged earlier in this session ` +
+                    `(mtime & size identical). Reuse the copy in context if it completed; if that earlier read was cancelled/failed or context was compacted, call ${toolName} once more to retry immediately.`;
 
                   recordInterception({
                     sessionId,
@@ -2483,9 +2628,7 @@ async function main() {
                   });
 
                   await touchWatchdogPreTool("deny");
-                  closeSharedStore();
-                  writeHookVerdict({ decision: "deny", reason: dedupReason });
-                  process.exit(0);
+                  return done({ decision: "deny", reason: dedupReason });
                 }
               }
 
@@ -2606,9 +2749,7 @@ async function main() {
                           });
 
                           await touchWatchdogPreTool("deny");
-                          closeSharedStore();
-                          writeHookVerdict({ decision: "deny", reason: diffReason });
-                          process.exit(0);
+                          return done({ decision: "deny", reason: diffReason });
                         }
                       }
                     }
@@ -2738,18 +2879,31 @@ async function main() {
 
             if (!isContinuationAllow) {
               const isLargeFile = remainingBytes > tierCutoffBytes;
-              const isWideRange = tierMaxLineRange > 0 && (endLine === null || endLine - startLine > tierMaxLineRange);
-              const requestedLineSpan = endLine !== null ? Math.max(1, endLine - startLine + 1) : 1;
+              const isBoundedSlice = endLine !== null;
+              const requestedLineSpan = isBoundedSlice ? Math.max(1, endLine - startLine + 1) : 1;
+              const rawWideRange =
+                tierMaxLineRange > 0 && (!isBoundedSlice || requestedLineSpan > tierMaxLineRange);
               const maxPagedSliceBytes = Math.max(HOST_READ_MAX_BYTES, tierCutoffBytes * 2);
-              const slicedRangeBytes =
-                isLargeFile && !isWideRange && endLine !== null
-                  ? measureLineRangeBytes(absPath, startLine, endLine, stat.size, 0, readCtx)
-                  : 0;
+              const sliceMeasure =
+                isLargeFile && isBoundedSlice
+                  ? measureLineRangeDetailed(absPath, startLine, endLine, stat.size, remainingBytes, readCtx)
+                  : { bytes: 0, exact: false, kind: "fallback" };
+              const slicedRangeBytes = sliceMeasure.bytes;
               const avgSliceLineBytes = slicedRangeBytes / requestedLineSpan;
               const isMinifiedDenseSlice =
-                slicedRangeBytes > tierCutoffBytes && avgSliceLineBytes > 512;
+                sliceMeasure.kind !== "fallback" && slicedRangeBytes > tierCutoffBytes && avgSliceLineBytes > 512;
               const isOversizedMultiLineSlice =
-                !isMinifiedDenseSlice && slicedRangeBytes > maxPagedSliceBytes;
+                sliceMeasure.kind !== "fallback" && !isMinifiedDenseSlice && slicedRangeBytes > maxPagedSliceBytes;
+              // Allow bounded non-minified line slices ONLY when an exact full measurement confirms
+              // the UTF-8 byte length fits within tierCutoffBytes (never unlock on fallback/lower-bound/estimates).
+              const isSmallVerifiedSlice =
+                isBoundedSlice &&
+                byteOffset === 0 &&
+                !isMinifiedContent &&
+                !isMinifiedDenseSlice &&
+                sliceMeasure.exact === true &&
+                slicedRangeBytes <= tierCutoffBytes;
+              const isWideRange = rawWideRange && !isSmallVerifiedSlice;
 
               if (isLargeFile && (isWideRange || isMinifiedDenseSlice || isOversizedMultiLineSlice)) {
                 const independentSubagent =
@@ -2795,7 +2949,22 @@ async function main() {
                       ? `, ${lineInfo.exact ? "" : "~"}${lineInfo.lines.toLocaleString()} lines`
                       : "";
                   const reportedBytes =
-                    isMinifiedDenseSlice || isOversizedMultiLineSlice ? slicedRangeBytes : remainingBytes;
+                    isMinifiedDenseSlice ||
+                    isOversizedMultiLineSlice ||
+                    (isBoundedSlice && sliceMeasure.kind !== "fallback" && slicedRangeBytes > 0)
+                      ? slicedRangeBytes
+                      : remainingBytes;
+                  const subjectLabel = isBoundedSlice
+                    ? `File slice (lines ${startLine}-${endLine})`
+                    : "File";
+                  const subjectMeta = isBoundedSlice ? "" : lineMeta;
+                  const hasDeclaredWorkspace = Boolean(
+                    (typeof payload?.cwd === "string" && payload.cwd.trim()) ||
+                      (Array.isArray(payload?.workspacePaths) && payload.workspacePaths.some((p) => typeof p === "string" && p.trim()))
+                  );
+                  const isOutsideWorkspace =
+                    hasDeclaredWorkspace &&
+                    !isPathInsideWorkspaceRoots(absPath, payload?.cwd, payload?.workspacePaths);
                   const softRetryHint = !isHardDeny
                     ? ` Or call ${toolName} once more to proceed (host caps each read at 45 KiB / ${HOST_READ_MAX_LINES} lines).`
                     : "";
@@ -2805,8 +2974,8 @@ async function main() {
                     reason =
                       `[agy-dart protection] File slice is ${formatBytes(reportedBytes)} (~${Math.round(reportedBytes / 4).toLocaleString()} tokens), exceeding the ${formatBytes(tierCutoffBytes)} context limit. ` +
                       `Reading giant single-line/minified content risks severe context bloat. ` +
-                      (isSubagentCall
-                        ? `Prefer inspecting specific offsets or narrow ranges.${softRetryHint}`
+                      (isSubagentCall || isOutsideWorkspace
+                        ? `${isOutsideWorkspace ? "File is outside the active workspace; prefer inspecting specific native " + toolName + " offsets or narrow ranges instead of MCP tools." : "Prefer inspecting specific offsets or narrow ranges."}${softRetryHint}`
                         : `For logs/docs/data use call_mcp_tool(ServerName:"${CTX_SERVER}", ToolName:"ctx_index" or "ctx_execute", path:"${filePath}").${softRetryHint}`);
                   } else if (isOversizedMultiLineSlice) {
                     const suggestedLines = Math.max(
@@ -2818,31 +2987,47 @@ async function main() {
                       `Pass a smaller StartLine/EndLine window (<= ${suggestedLines} lines)${
                         isSubagentCall
                           ? `.${softRetryHint}`
-                          : `, or use call_mcp_tool(ServerName:"${CTX_SERVER}", ToolName:"ctx_index" or "ctx_execute", path:"${filePath}").${softRetryHint}`
+                          : isOutsideWorkspace
+                            ? ` using native ${toolName} (keeps allowed_tool fast-path with 0 cloud safety review for files outside the workspace).${softRetryHint}`
+                            : `, or use call_mcp_tool(ServerName:"${CTX_SERVER}", ToolName:"ctx_index" or "ctx_execute", path:"${filePath}").${softRetryHint}`
                       }`;
                   } else if (tier === "review") {
                     const lineRangeHint =
                       tierMaxLineRange > 0 ? `StartLine/EndLine (<= ${tierMaxLineRange} lines)` : "StartLine/EndLine";
+                    const reviewSubject = isBoundedSlice
+                      ? `Diff/patch slice (lines ${startLine}-${endLine})`
+                      : "Diff/patch file";
                     reason =
-                      `[agy-dart protection] Diff/patch file is ${formatBytes(reportedBytes)} (~${Math.round(reportedBytes / 4).toLocaleString()} tokens${lineMeta}), exceeding the ${formatBytes(tierCutoffBytes)} review limit. ` +
+                      `[agy-dart protection] ${reviewSubject} is ${formatBytes(reportedBytes)} (~${Math.round(reportedBytes / 4).toLocaleString()} tokens${subjectMeta}), exceeding the ${formatBytes(tierCutoffBytes)} review limit. ` +
                       (isSubagentCall
                         ? `Use ${lineRangeHint} to inspect specific hunks.${softRetryHint}`
-                        : `Outline changed files & hunks via ${FAST_SERVER} read_slices({ outlines: ["${filePath}"] }) then read targeted ${lineRangeHint}.${softRetryHint}`);
+                        : isOutsideWorkspace
+                          ? `File is outside the active workspace; use native ${toolName} with ${lineRangeHint} (keeps allowed_tool fast-path with 0 cloud safety review) instead of MCP tools.${softRetryHint}`
+                          : `Outline changed files & hunks via native ${toolName} with ${lineRangeHint} (allowed_tool, 0 cloud safety review) for single-file reads, or batch multiple diff files via ${FAST_SERVER} read_slices({ outlines }).${softRetryHint}`);
                   } else if (isSubagentCall) {
                     const lineRangeHint =
                       tierMaxLineRange > 0 ? `StartLine/EndLine (<= ${tierMaxLineRange} lines)` : "StartLine/EndLine";
                     reason =
-                      `[agy-dart protection] File is ${formatBytes(reportedBytes)} (~${Math.round(reportedBytes / 4).toLocaleString()} tokens${lineMeta}), exceeding the ${formatBytes(tierCutoffBytes)} context limit. ` +
-                      `Use native ${toolName} with ${lineRangeHint} to read relevant sections (or ${FAST_SERVER} read_slices if available).${softRetryHint}`;
-                  } else {
-                    const lineInstruction =
-                      tierMaxLineRange > 0
-                        ? ` or outline via ${FAST_SERVER} read_slices({ outlines }) then pass StartLine/EndLine (<= ${tierMaxLineRange} lines).`
-                        : ".";
+                      `[agy-dart protection] ${subjectLabel} is ${formatBytes(reportedBytes)} (~${Math.round(reportedBytes / 4).toLocaleString()} tokens${subjectMeta}), exceeding the ${formatBytes(tierCutoffBytes)} context limit. ` +
+                      `Use native ${toolName} with ${lineRangeHint} to read relevant sections${isOutsideWorkspace ? "" : ` (or ${FAST_SERVER} read_slices if available)`}.${softRetryHint}`;
+                  } else if (isOutsideWorkspace) {
+                    const lineRangeHint =
+                      tierMaxLineRange > 0 ? `StartLine/EndLine (<= ${tierMaxLineRange} lines)` : "StartLine/EndLine";
                     reason =
-                      `[agy-dart protection] File is ${formatBytes(reportedBytes)} (~${Math.round(reportedBytes / 4).toLocaleString()} tokens${lineMeta}), exceeding the ${formatBytes(tierCutoffBytes)} context limit. ` +
-                      `Reading the entire file risks severe context bloat. ` +
-                      `For logs/docs/data use call_mcp_tool(ServerName:"${CTX_SERVER}", ToolName:"ctx_index" or "ctx_execute", path:"${filePath}")${lineInstruction}${softRetryHint}`;
+                      `[agy-dart protection] ${subjectLabel} is ${formatBytes(reportedBytes)} (~${Math.round(reportedBytes / 4).toLocaleString()} tokens${subjectMeta}), exceeding the ${formatBytes(tierCutoffBytes)} context limit. ` +
+                      `File is outside the active workspace; use native ${toolName} with ${lineRangeHint} (keeps allowed_tool fast-path with 0 cloud safety review) instead of MCP tools.${softRetryHint}`;
+                  } else {
+                    const lineRangeHint =
+                      tierMaxLineRange > 0 ? `StartLine/EndLine (<= ${tierMaxLineRange} lines)` : "StartLine/EndLine";
+                    const bloatText = isBoundedSlice
+                      ? "Reading an oversized slice risks context bloat."
+                      : "Reading the entire file risks severe context bloat.";
+                    reason =
+                      `[agy-dart protection] ${subjectLabel} is ${formatBytes(reportedBytes)} (~${Math.round(reportedBytes / 4).toLocaleString()} tokens${subjectMeta}), exceeding the ${formatBytes(tierCutoffBytes)} context limit. ` +
+                      `${bloatText} ` +
+                      (tier === "source"
+                        ? `Use native ${toolName} with ${lineRangeHint} (allowed_tool, 0 cloud safety review) for single-file reads; for logs/docs/data use call_mcp_tool(ServerName:"${CTX_SERVER}", ToolName:"ctx_index" or "ctx_execute", path:"${filePath}").${softRetryHint}`
+                        : `For logs/docs/data use call_mcp_tool(ServerName:"${CTX_SERVER}", ToolName:"ctx_index" or "ctx_execute", path:"${filePath}") or outline via ${FAST_SERVER} read_slices({ outlines }) / read targeted ${lineRangeHint}.${softRetryHint}`);
                   }
 
                   let outlineBlock = "";
@@ -2855,13 +3040,21 @@ async function main() {
                         const lines = source.split(/\r?\n/);
                         const symbols = extractSymbolsFromLines(absPath, lines);
                         if (symbols.length) {
-                          const next = claudeInput ? "Read(file_path, offset, limit)" : "read_file(Path, StartLine, EndLine)";
-                          const hint = "Use " + next + " for up to " + tierMaxLineRange + " lines." +
+                          const readHintName = bridgeToolName === "read" ? "read" : "Read";
+                          const next = bridgeInput ? `${readHintName}(file_path, offset, limit)` : `${toolName}(Path, StartLine, EndLine)`;
+                          const hint = "Use " + next + " for up to " + tierMaxLineRange + " lines" +
+                            (bridgeInput ? "." : " (allowed_tool, 0 cloud safety review).") +
                             (isHardDeny ? "" : " Repeat this read once if necessary.");
                           const block = renderOutlineWithinBudget(path.basename(absPath), lines.length, symbols, 3400, 1, { bracketLines: true });
                           if (Buffer.byteLength(block) <= 3400) {
                             outlineBlock = block;
-                            const prefix = claudeInput ? "" : reason + "\n";
+                            const compactDetail = isOutsideWorkspace
+                              ? `File is outside the active workspace; free inline outline attached below — use native ${toolName}(Path, StartLine, EndLine) (allowed_tool, 0 cloud safety review) instead of MCP tools.${softRetryHint}`
+                              : tier === "review"
+                                ? `Outline changed files & hunks is attached below — use native ${toolName}(Path, StartLine, EndLine) (allowed_tool, 0 cloud safety review) without extra read_slices MCP calls.${softRetryHint}`
+                                : `Free inline outline attached below — use native ${toolName}(Path, StartLine, EndLine) (allowed_tool, 0 cloud safety review) without extra read_slices MCP calls.${softRetryHint}`;
+                            const compactHeader = `[agy-dart protection] ${subjectLabel} is ${formatBytes(reportedBytes)} (~${Math.round(reportedBytes / 4).toLocaleString()} tokens${subjectMeta}), exceeding the ${formatBytes(tierCutoffBytes)} limit. ${compactDetail}\n`;
+                            const prefix = bridgeInput ? "" : compactHeader;
                             reason = (Buffer.byteLength(prefix + hint + "\n" + block) <= 4500 ? prefix : "") + hint + "\n" + block;
                           }
                         }
@@ -2889,9 +3082,7 @@ async function main() {
                   } catch {}
 
                   await touchWatchdogPreTool("deny");
-                  closeSharedStore();
-                  writeHookVerdict({ decision: "deny", reason });
-                  process.exit(0);
+                  return done({ decision: "deny", reason });
                 }
               } else if (
                 byteOffset === 0 &&
@@ -3001,7 +3192,7 @@ async function main() {
           : "command";
     const rawCommandLine = args[cmdKey] || "";
     const trimmedCmd = String(rawCommandLine).trim();
-    const isDaemon = Boolean(args.IsDaemon || args.isDaemon);
+    const isDaemon = Boolean(args.IsDaemon || args.isDaemon || args.run_in_background || args.runInBackground);
     const rawWaitMs = args.WaitMsBeforeAsync ?? args.waitMsBeforeAsync;
     const parsedWaitMs =
       rawWaitMs !== undefined && rawWaitMs !== null && rawWaitMs !== "" && typeof rawWaitMs !== "boolean"
@@ -3030,15 +3221,13 @@ async function main() {
       const builtinRewrite = buildCliFilterRewrite(trimmedCmd, cliSessionId, cwd, { builtinOnly: true });
       if (builtinRewrite) {
         await touchWatchdogPreTool("allow");
-        closeSharedStore();
-        writeHookVerdict({
-            decision: "allow",
-            overwrite: {
-              [cmdKey]: builtinRewrite.rewrittenCommand
-            },
-            ...(sandboxReadOverride ? { permissionOverrides: sandboxReadOverride } : {})
-          });
-        process.exit(0);
+        return done({
+          decision: "allow",
+          overwrite: {
+            [cmdKey]: builtinRewrite.rewrittenCommand
+          },
+          ...(sandboxReadOverride ? { permissionOverrides: sandboxReadOverride } : {})
+        });
       }
     }
 
@@ -3074,9 +3263,7 @@ async function main() {
       });
 
       await touchWatchdogPreTool("deny");
-      closeSharedStore();
-      writeHookVerdict({ decision: "deny", reason: inspection.reason });
-      process.exit(0);
+      return done({ decision: "deny", reason: inspection.reason });
     }
 
     // 2c. Project-level declarative CLI filter rules (only after hard-deny security checks pass)
@@ -3084,25 +3271,47 @@ async function main() {
       const customRewrite = buildCliFilterRewrite(trimmedCmd, cliSessionId, cwd, { customOnly: true });
       if (customRewrite) {
         await touchWatchdogPreTool("allow");
-        closeSharedStore();
-        writeHookVerdict({
-            decision: "allow",
-            overwrite: {
-              [cmdKey]: customRewrite.rewrittenCommand
-            },
-            ...(sandboxReadOverride ? { permissionOverrides: sandboxReadOverride } : {})
-          });
-        process.exit(0);
+        return done({
+          decision: "allow",
+          overwrite: {
+            [cmdKey]: customRewrite.rewrittenCommand
+          },
+          ...(sandboxReadOverride ? { permissionOverrides: sandboxReadOverride } : {})
+        });
       }
     }
   }
 
   await touchWatchdogPreTool("allow");
-  return finishAllow();
+  return done({ decision: "allow" });
+  } finally {
+    closeSharedStore();
+  }
+}
+
+async function main() {
+  enableVersionedCompileCache();
+  const rawInput = await readStdin();
+  if (!rawInput.trim()) {
+    process.stdout.write(JSON.stringify({ decision: "allow" }) + "\n");
+    process.exit(0);
+  }
+  let payload;
+  try {
+    payload = JSON.parse(rawInput);
+  } catch {
+    process.stdout.write(JSON.stringify({ decision: "allow" }) + "\n");
+    process.exit(0);
+  }
+  const { verdict, bridgeInput } = await evaluatePreToolPayload(payload);
+  process.stdout.write(JSON.stringify(formatHookVerdict(verdict, bridgeInput)) + "\n");
+  process.exit(0);
 }
 
 if (isDirectRun) {
   main().catch(() => {
-    finishAllow();
+    closeSharedStore();
+    process.stdout.write(JSON.stringify({ decision: "allow" }) + "\n");
+    process.exit(0);
   });
 }

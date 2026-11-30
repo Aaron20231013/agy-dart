@@ -1,11 +1,13 @@
 import {
   analyzeMultipleSessionsCache,
   BUST_DROP_RATIO,
+  computeKeepalivePingTokenSplit,
   DEFAULT_CACHE_TTL_SEC,
   DEFAULT_INPUT_PRICE_PER_1M,
   extractStepTokenUsage,
   MIN_CACHEABLE_CONTEXT_TOKENS,
-  resolveModelProfile
+  resolveModelProfile,
+  scheduleKeepAlivePings
 } from "./cache-analyzer.js";
 
 const TTL_5M_SEC = 300;
@@ -326,6 +328,7 @@ function extractSessionTrace(steps, parsedOpts) {
     totalCacheCreation1hTokens += usage.cacheCreation1hTokens;
 
     const activeTurnProfile = resolveModelProfile(model || prevModel || currentModel);
+    const activeMinCacheable = activeTurnProfile.minCacheableTokens ?? MIN_CACHEABLE_CONTEXT_TOKENS;
     if (usage.cacheCreation1hTokens > 0) {
       seen1hWriteByProfile.set(activeTurnProfile.id, true);
     }
@@ -334,14 +337,30 @@ function extractSessionTrace(steps, parsedOpts) {
       hasSeenPlanner && tMs !== null && prevPlannerMs !== null && tMs >= prevPlannerMs
         ? Math.round((tMs - prevPlannerMs) / 1000)
         : null;
+    const deltaTokens = hasSeenPlanner ? ctxTokens - prevCtxTokens : ctxTokens;
 
     let obsWasBust = false;
     let obsBustCause = null;
 
-    if (hasSeenPlanner && prevCtxTokens >= MIN_CACHEABLE_CONTEXT_TOKENS) {
+    if (hasSeenPlanner && prevCtxTokens >= activeMinCacheable) {
       const retainedRatio = prevCtxTokens > 0 ? usage.cacheReadTokens / prevCtxTokens : 1;
-      const isBust = retainedRatio < BUST_DROP_RATIO || (prevCtxTokens >= 10000 && usage.cacheReadTokens === 0);
       const sameModel = !prevModel || !model || prevModel === model;
+      // Align with cache-analyzer.js: Gemini 4 implicit caching re-processes the trailing
+      // 2,050 tokens when a turn adds < 2,050 tokens; do not misclassify that as a cache bust.
+      const tailReprocessThreshold = activeTurnProfile.minTurnDeltaForFullCache || 0;
+      const isExpectedSmallDeltaTailReprocess =
+        tailReprocessThreshold > 0 &&
+        sameModel &&
+        !mediaLoadedSincePrev &&
+        !systemMsgSincePrev &&
+        ctxTokens >= prevCtxTokens &&
+        deltaTokens > 0 &&
+        deltaTokens < tailReprocessThreshold &&
+        usage.cacheReadTokens > 0 &&
+        prevCtxTokens - usage.cacheReadTokens <= tailReprocessThreshold + 256;
+      const isBust =
+        !isExpectedSmallDeltaTailReprocess &&
+        (retainedRatio < BUST_DROP_RATIO || (prevCtxTokens >= 10000 && usage.cacheReadTokens === 0));
 
       if (!isBust) {
         if (retainedRatio >= BUST_DROP_RATIO && usage.cacheReadTokens > 0 && gapSec !== null && sameModel) {
@@ -383,6 +402,7 @@ function extractSessionTrace(steps, parsedOpts) {
       model: model || prevModel || "",
       prevModel,
       turnProfile: activeTurnProfile,
+      minCacheableTokens: activeMinCacheable,
       gapSec,
       ctxTokens,
       cacheReadTokens: usage.cacheReadTokens,
@@ -474,6 +494,7 @@ function extractSessionTrace(steps, parsedOpts) {
 
   return {
     profile: matchedProfile,
+    minCacheableTokens: matchedProfile.minCacheableTokens ?? MIN_CACHEABLE_CONTEXT_TOKENS,
     model: currentModel || null,
     windowTokens,
     effectiveTtlSec,
@@ -570,11 +591,12 @@ function replayTtlPolicy(traces, parsedOpts, observedCostUsd, { id, label, ttlSe
     for (let idx = 0; idx < trace.turns.length; idx++) {
       const turn = trace.turns[idx];
       const simCtx = turn.ctxTokens;
+      const turnMinCacheable = turn.minCacheableTokens ?? trace.minCacheableTokens ?? MIN_CACHEABLE_CONTEXT_TOKENS;
       let simRead = 0;
       let simWrite = 0;
       let simUncached = 0;
 
-      if (idx === 0 || prevSimCtx < MIN_CACHEABLE_CONTEXT_TOKENS) {
+      if (idx === 0 || prevSimCtx < turnMinCacheable) {
         const isSmallGapExpired = idx > 0 && turn.gapSec !== null && turn.gapSec >= ttlSec;
         if (turn.cacheReadTokens > 0 && !isSmallGapExpired) {
           // Mid-conversation snippet or small-prefix warm read
@@ -593,7 +615,7 @@ function replayTtlPolicy(traces, parsedOpts, observedCostUsd, { id, label, ttlSe
           // Cold start
           simRead = 0;
           const newTokens = simCtx;
-          if (isExplicitWriteModel && simCtx >= MIN_CACHEABLE_CONTEXT_TOKENS) {
+          if (isExplicitWriteModel && simCtx >= turnMinCacheable) {
             if (trace.hasExplicitCacheCreation && turn.cacheCreationTokens > 0) {
               const tail = Math.min(turn.uncachedTokens, newTokens);
               simWrite = Math.max(0, newTokens - tail);
@@ -634,7 +656,7 @@ function replayTtlPolicy(traces, parsedOpts, observedCostUsd, { id, label, ttlSe
           totalWasted += Math.max(0, expectedReusable - simRead);
 
           const newTokens = Math.max(0, simCtx - simRead);
-          if (isExplicitWriteModel && simCtx >= MIN_CACHEABLE_CONTEXT_TOKENS) {
+          if (isExplicitWriteModel && simCtx >= turnMinCacheable) {
             if (turn.obsWasBust && turn.cacheCreationTokens > 0) {
               const tail = Math.min(turn.uncachedTokens, newTokens);
               simWrite = Math.max(0, newTokens - tail);
@@ -832,7 +854,8 @@ function replayColdBoundaryCompactPolicy(traces, observedCostUsd) {
       } else {
         // Carry reduced context forward across subsequent turns in this episode
         simCtx = Math.max(0, turn.ctxTokens - episodeReduction);
-        if (idx > 0 && prevSimCtx >= MIN_CACHEABLE_CONTEXT_TOKENS) {
+        const turnMinCacheable = turn.minCacheableTokens ?? trace.minCacheableTokens ?? MIN_CACHEABLE_CONTEXT_TOKENS;
+        if (idx > 0 && prevSimCtx >= turnMinCacheable) {
           const retentionRatio =
             turn.prevCtxTokens > 0 ? Math.min(1, turn.cacheReadTokens / turn.prevCtxTokens) : 0;
           if (turn.obsWasBust) {
@@ -1056,6 +1079,8 @@ function replayKeepAlivePolicy(traces, parsedOpts, observedCostUsd, { id, label,
     let prevDiscountRate = trace.cacheDiscountRate;
     let prevInputPricePer1M = trace.inputPricePer1M;
     let prevObsWriteMult = trace.obsWriteMult;
+    let prevTailReprocessTokens = trace.profile?.minTurnDeltaForFullCache ?? 0;
+    const maxPings = mode === "1x" ? 1 : parsedOpts.maxPingsPerGap;
 
     for (let idx = 0; idx < trace.turns.length; idx++) {
       const turn = trace.turns[idx];
@@ -1073,46 +1098,24 @@ function replayKeepAlivePolicy(traces, parsedOpts, observedCostUsd, { id, label,
       if (
         idx > 0 &&
         prevSimCtx >= parsedOpts.keepaliveMinTokens &&
-        sameModel &&
-        !isCompaction &&
         turn.gapSec !== null &&
-        turn.gapSec >= trace.effectiveTtlSec
+        turn.gapSec >= pingIntervalSec
       ) {
-        const pingDiscount = turn.discountRate ?? prevDiscountRate ?? trace.cacheDiscountRate;
-        const pingPrice = turn.inputPricePer1M ?? prevInputPricePer1M ?? trace.inputPricePer1M;
-        const pingWriteMult = turn.obsWriteMult ?? prevObsWriteMult ?? trace.obsWriteMult;
-
-        if (mode === "1x") {
-          interTurnPings += 1;
-          const pingRead = prevSimCtx;
-          const pingUncached = parsedOpts.pingOverheadTokens;
-          sessCached += pingRead;
-          sessUncached += pingUncached;
-          sessCostRaw += computeTokenCostUsd(
-            pingRead,
-            pingUncached,
-            0,
-            pingDiscount,
-            pingWriteMult,
-            pingPrice
-          );
-          if (turn.gapSec < trace.effectiveTtlSec + pingIntervalSec && !isNonTtlObsBust) {
-            bridgedByKeepAlive = true;
-            if (turn.obsWasBust && turn.obsBustCause === "ttl_idle_expiry") {
-              avoidedIdleBusts += 1;
-            }
-          } else {
-            wastedPings += 1;
-          }
-        } else {
-          const rawNeeded = Math.max(1, Math.floor(turn.gapSec / pingIntervalSec));
-          if (rawNeeded > parsedOpts.maxPingsPerGap) {
+        const schedule = scheduleKeepAlivePings(turn.gapSec, { pingIntervalSec, maxPings });
+        if (schedule.pings > 0) {
+          if (mode !== "1x" && schedule.capped) {
             cappedGapCount += 1;
           }
-          const nPings = Math.min(parsedOpts.maxPingsPerGap, rawNeeded);
-          interTurnPings += nPings;
-          const pingRead = prevSimCtx * nPings;
-          const pingUncached = parsedOpts.pingOverheadTokens * nPings;
+          const pingDiscount = prevDiscountRate ?? turn.discountRate ?? trace.cacheDiscountRate;
+          const pingPrice = prevInputPricePer1M ?? turn.inputPricePer1M ?? trace.inputPricePer1M;
+          const pingWriteMult = prevObsWriteMult ?? turn.obsWriteMult ?? trace.obsWriteMult;
+          const split = computeKeepalivePingTokenSplit(prevSimCtx, {
+            pingOverheadTokens: parsedOpts.pingOverheadTokens,
+            tailReprocessTokens: prevTailReprocessTokens
+          });
+          interTurnPings += schedule.pings;
+          const pingRead = split.cachedReadTokens * schedule.pings;
+          const pingUncached = split.uncachedTokens * schedule.pings;
           sessCached += pingRead;
           sessUncached += pingUncached;
           sessCostRaw += computeTokenCostUsd(
@@ -1123,14 +1126,20 @@ function replayKeepAlivePolicy(traces, parsedOpts, observedCostUsd, { id, label,
             pingWriteMult,
             pingPrice
           );
-          const maxReachableSec = nPings * pingIntervalSec + trace.effectiveTtlSec;
-          if (turn.gapSec < maxReachableSec && !isNonTtlObsBust) {
+          const maxReachableSec = schedule.pings * pingIntervalSec + trace.effectiveTtlSec;
+          if (
+            sameModel &&
+            !isCompaction &&
+            turn.gapSec >= trace.effectiveTtlSec &&
+            turn.gapSec < maxReachableSec &&
+            !isNonTtlObsBust
+          ) {
             bridgedByKeepAlive = true;
             if (turn.obsWasBust && turn.obsBustCause === "ttl_idle_expiry") {
               avoidedIdleBusts += 1;
             }
           } else {
-            wastedPings += nPings;
+            wastedPings += schedule.pings;
           }
         }
       }
@@ -1179,6 +1188,7 @@ function replayKeepAlivePolicy(traces, parsedOpts, observedCostUsd, { id, label,
       prevDiscountRate = tDiscount;
       prevObsWriteMult = tWriteMult;
       prevInputPricePer1M = tPrice;
+      prevTailReprocessTokens = turn.turnProfile?.minTurnDeltaForFullCache ?? trace.profile?.minTurnDeltaForFullCache ?? 0;
     }
 
     const lastTurn = trace.turns[trace.turns.length - 1];
@@ -1187,15 +1197,17 @@ function replayKeepAlivePolicy(traces, parsedOpts, observedCostUsd, { id, label,
       lastTurn.ctxTokens >= parsedOpts.keepaliveMinTokens &&
       parsedOpts.keepaliveTailSec > 0
     ) {
-      const nTail =
-        mode === "1x"
-          ? 1
-          : Math.min(parsedOpts.maxPingsPerGap, Math.floor(parsedOpts.keepaliveTailSec / pingIntervalSec));
+      const tailSchedule = scheduleKeepAlivePings(parsedOpts.keepaliveTailSec, { pingIntervalSec, maxPings });
+      const nTail = tailSchedule.pings;
       if (nTail > 0) {
         tailPings += nTail;
         wastedPings += nTail;
-        const pingRead = lastTurn.ctxTokens * nTail;
-        const pingUncached = parsedOpts.pingOverheadTokens * nTail;
+        const split = computeKeepalivePingTokenSplit(lastTurn.ctxTokens, {
+          pingOverheadTokens: parsedOpts.pingOverheadTokens,
+          tailReprocessTokens: prevTailReprocessTokens
+        });
+        const pingRead = split.cachedReadTokens * nTail;
+        const pingUncached = split.uncachedTokens * nTail;
         sessCached += pingRead;
         sessUncached += pingUncached;
         sessCostRaw += computeTokenCostUsd(

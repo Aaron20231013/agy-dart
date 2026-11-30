@@ -42,6 +42,7 @@ import {
   createStandaloneServer,
   registerSidecarRoutes
 } from "../sidecars/dashboard/server.mjs";
+import { readDashboardHtml } from "./helpers/dashboard-html.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -110,7 +111,7 @@ function httpJsonRequest(port, reqPath, { method = "GET", headers = {}, body = u
 }
 
 function createDashboardVmSandbox({ fetchImpl, initialSearch = "", sidecarObj = undefined, copiedOut = [] } = {}) {
-  const html = fs.readFileSync(path.join(ROOT, "sidecars", "dashboard", "index.html"), "utf8");
+  const html = readDashboardHtml();
   const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
   assert.ok(scriptMatches.length >= 1, "index.html must contain inline <script>");
   const mainScript = scriptMatches[0][1];
@@ -1660,7 +1661,8 @@ test("v1.7.3-5: Git states (untracked dir/file, clean commit, detached HEAD, unb
     await vm.runInContext("copyHandoffPrompt();", ctx);
     assert.equal(copied.length, 2);
     assert.ok(copied[0].includes("# Fact Brief Markdown"));
-    assert.ok(copied[1].includes("请为新窗口写一份可直接使用的 Markdown 交接单，控制在 800 字以内"));
+    assert.ok(copied[1].startsWith("宝宝，请为新窗口写一份可直接使用的 Markdown 交接单，控制在 800 字以内"));
+    assert.ok(copied[1].includes("但交接单正文的第一个词必须是「宝宝」（第一句直接以「宝宝，」开头）"));
     assert.ok(copied[1].includes("feat/handoff"));
     assert.ok(copied[1].includes("task.md"));
     assert.ok(copied[1].includes("AssertionError: boom"));
@@ -1673,7 +1675,8 @@ test("v1.7.3-5: Git states (untracked dir/file, clean commit, detached HEAD, unb
     assert.ok(elements.get("kv-handoff-warmth-hint").textContent.includes("Cache is cold"));
     await vm.runInContext("copyHandoffPrompt();", ctx);
     assert.equal(copied.length, 3);
-    assert.ok(copied[2].includes("Write a ready-to-use Markdown handoff brief"));
+    assert.ok(copied[2].startsWith("Sweetie, please write a ready-to-use Markdown handoff brief"));
+    assert.ok(copied[2].includes('starting the very first sentence of the brief with "Sweetie," as its first word'));
     assert.ok(copied[2].includes("feat/handoff") && copied[2].includes("src_fail_9"));
 
     // Verify lossless Markdown backtick quoting & structure validity in buildSemanticHandoffPrompt (P2-09)
@@ -7394,6 +7397,17 @@ test("v1.7.3-16: Wrap-up Item 1 — Aggregate alert card Copy Rescue Brief / Vie
         ` drawerOpen=${state.drawerOpen}, targeted=${state.targeted}, ended=${state.ended})`
     );
   };
+  const waitForWatchdogCurrent = async (ctx, expectedConvId, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const ready = vm.runInContext(
+        `Boolean(cachedWatchdog?.current?.conversationId === ${JSON.stringify(expectedConvId)} && isWatchdogIncidentAlignedWithTarget() && getCurrentWatchdogIncidentKey())`,
+        ctx
+      );
+      if (ready) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
 
   try {
     // 1. Direct API checks: targeted stallConversationId=A vs ordinary aggregate (top=B) vs non-existent/reserved/unsafe
@@ -7722,7 +7736,7 @@ test("v1.7.3-16: Wrap-up Item 1 — Aggregate alert card Copy Rescue Brief / Vie
         });
         await new Promise((r) => setTimeout(r, 30));
         vm.runInContext("setScope('app');", liveCtx);
-        await new Promise((r) => setTimeout(r, 50));
+        await waitForWatchdogCurrent(liveCtx, convA);
         hoBodies.length = 0;
 
         vm.runInContext("openWatchdogRescueDrawer();", liveCtx);
@@ -7780,7 +7794,7 @@ test("v1.7.3-16: Wrap-up Item 1 — Aggregate alert card Copy Rescue Brief / Vie
         });
         await new Promise((r) => setTimeout(r, 25));
         vm.runInContext("setScope('app');", promoCtx);
-        await new Promise((r) => setTimeout(r, 35));
+        await waitForWatchdogCurrent(promoCtx, convA);
         promoBodies.length = 0;
         serverPromotedB = true;
         vm.runInContext("openWatchdogRescueDrawer();", promoCtx);
@@ -7895,7 +7909,7 @@ test("v1.7.3-16: Wrap-up Item 1 — Aggregate alert card Copy Rescue Brief / Vie
 
         await new Promise((r) => setTimeout(r, 30));
         vm.runInContext(`setScope(${JSON.stringify(aggScope)});`, ctx);
-        await new Promise((r) => setTimeout(r, 60));
+        await waitForWatchdogCurrent(ctx, convA);
         assert.equal(vm.runInContext("cachedWatchdog?.current?.conversationId", ctx), convA);
 
         hoBodies.length = 0;
@@ -8095,7 +8109,7 @@ test("v1.7.3-16: Wrap-up Item 1 — Aggregate alert card Copy Rescue Brief / Vie
 
         await new Promise((r) => setTimeout(r, 30));
         vm.runInContext(`setScope(${JSON.stringify(aggScope)});`, ctx);
-        await new Promise((r) => setTimeout(r, 60));
+        await waitForWatchdogCurrent(ctx, convA);
         assert.equal(vm.runInContext("cachedWatchdog?.current?.conversationId", ctx), convA);
 
         // Step 1: Click A's "View Brief" via bound button handler, defer A's HTTP response
@@ -8304,7 +8318,7 @@ test("v1.7.3-16: Wrap-up Item 1 — Aggregate alert card Copy Rescue Brief / Vie
 
         await new Promise((r) => setTimeout(r, 30));
         vm.runInContext(`setScope(${JSON.stringify(aggScope)});`, ctx);
-        await new Promise((r) => setTimeout(r, 60));
+        await waitForWatchdogCurrent(ctx, convA);
 
         hoBodies.length = 0;
         copied.length = 0;
@@ -9318,7 +9332,7 @@ test("v1.7.3-16: Wrap-up Item 1 — Aggregate alert card Copy Rescue Brief / Vie
 
       await new Promise((r) => setTimeout(r, 30));
       vm.runInContext(`setScope(${JSON.stringify(aggScope)});`, ctx);
-      await new Promise((r) => setTimeout(r, 50));
+      await waitForWatchdogCurrent(ctx, convA);
 
       // Open A's View Brief -> shows A (Claude 150k), Copy enabled
       hoBodies.length = 0;

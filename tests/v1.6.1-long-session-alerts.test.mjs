@@ -30,6 +30,7 @@ import {
 import { evaluateCacheAlerts } from "../hooks/pre-invocation.mjs";
 import { suppressSqliteExperimentalWarning } from "../hooks/compile-cache.mjs";
 import { closeRuntimeStore, registerSidecarRoutes } from "../sidecars/dashboard/server.mjs";
+import { readDashboardHtml } from "./helpers/dashboard-html.mjs";
 
 suppressSqliteExperimentalWarning();
 
@@ -84,8 +85,12 @@ test("v1.6.1-1: Dynamic timeout matrix (600s / 900s / 1200s), isHighReasoningMod
 
   // 2. High-reasoning model matcher positive & negative boundary checks
   for (const posModel of [
+    "gemini-4-carbon",
     "gemini-4-carbon-high",
+    "gemini-4-neon",
     "gemini-4-neon-xhigh",
+    "orchestrator-neon",
+    "orchestrator_neon",
     "Carbon High",
     "Neon (XHigh)",
     "Claude Thinking",
@@ -108,8 +113,11 @@ test("v1.6.1-1: Dynamic timeout matrix (600s / 900s / 1200s), isHighReasoningMod
     undefined,
     "gpt-4o",
     "gpt-4o-mini",
-    "gemini-4-carbon",
     "gemini-4-carbon-low",
+    "gemini-4-carbon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-hydrogen",
     "claude-4-sonnet",
     "deepseek-v3",
     "highlight-v2",
@@ -623,7 +631,7 @@ test("v1.6.1-3: run_workflow & apply_edits({ verify }) & generate_image classifi
 });
 
 test("v1.6.1-4: Suppress false-idle TTL alerts during stopped_bg_pending, active child subagents, PreInvocation SYSTEM_MESSAGE wakeups & Sidecar active turns — while preserving true-idle 3/3 exhausted popup", async () => {
-  const htmlSrc = fs.readFileSync(path.join(ROOT, "sidecars", "dashboard", "index.html"), "utf8");
+  const htmlSrc = readDashboardHtml();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-v161-ttl-"));
   const dbPath = path.join(tmpDir, "context.db");
   const cfgPath = path.join(tmpDir, "config.json");
@@ -796,7 +804,8 @@ test("v1.6.1-4: Suppress false-idle TTL alerts during stopped_bg_pending, active
     const hookEnv = {
       ...process.env,
       AGY_DART_DB_PATH: dbPath,
-      AGY_DART_CONFIG_PATH: cfgPath
+      AGY_DART_CONFIG_PATH: cfgPath,
+      AGY_DART_CACHE_WATCH_INLINE_ALERTS: "1"
     };
 
     // Seed `usedCount: 2` + post-compact `file_reads` on `conv-bg-wake`, and test stale `lastUserInput: "/compact"` on background wakeup!
@@ -1337,7 +1346,7 @@ test("v1.6.1-4: Suppress false-idle TTL alerts during stopped_bg_pending, active
           stStop,
           "Stop",
           { conversationId: "conv-sidecar-live", terminationReason: "NO_TOOL_CALL" },
-          { nowMs: realNowMs }
+          { nowMs: realNowMs - 420_000 }
         );
         // Also verify `cleanupStaleLeasesOnStartup` retires a prior-app `stopped_bg_pending` lease
         writeWatchdogLease(stStop, {
